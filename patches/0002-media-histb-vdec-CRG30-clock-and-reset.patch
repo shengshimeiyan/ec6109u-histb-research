@@ -1,0 +1,98 @@
+From: EC6109-U mainline research
+Subject: [PATCH] media/histb-vdec: raise CRG30 clocks and drop its soft resets
+Date: 2026-11-29
+
+CRG30 does carry both a clock enable and three soft-reset requests, even
+though the clock driver's comment claims it has neither.  Authoritative
+layout from the vendor header
+(msp/drv/hdmi/hdmi_2_0/product/hisiv100/regs/hdmi_reg_crg.h):
+
+  bit 0    vdh_cken           clock enable
+  bit 1    vdhdsp_cken        DSP clock enable
+  bit 4    vdh_all_srst_req   soft reset, whole decoder
+  bit 5    vdh_scd_srst_req   soft reset, stream distributor
+  bit 6    vdh_mfd_srst_req   soft reset, decode core
+  bits 9:8 vdh_clk_sel        clock source select
+
+The bootloader hands CRG30 over as 0x70 (U-Boot "md.l 0xf8a22070 8"),
+i.e. both clocks gated and all three requests raised.  Undo both before
+touching anything the block owns, and pick CRG30 up before the reset that
+opens the decoder's own registers.
+
+Related CRG registers, from the vendor hi3798mv200-clock.h:
+
+  PERI_CRG30_VDH              0x0078
+  PERI_CRG84_PLL_LOCK         0x0150  (reads 0x7f here: all PLLs locked)
+  PERI_CRG85_SW_READBACK      0x0154  (bits 30:29 = vdh_clk_seled)
+  PERI_CRG93_VDH_RST_READBACK 0x0174
+
+The block still does not answer after this, so the tree keeps &vdec
+disabled; see docs/mainline-bringup-log.md section 14.
+---
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c	2026-11-29 23:58:34.666745374 +0800
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c	2026-11-29 23:58:34.666870683 +0800
+@@ -114,7 +114,7 @@
+ }
+ 
+ 
+-static int histb_vdec_v5_clock_select(struct histb_vdec_v5 *dec)
++int histb_vdec_v5_clock_select(struct histb_vdec_v5 *dec)
+ {
+ 	struct regmap *crg = dec->crg;
+ 	int ret;
+@@ -122,6 +122,26 @@
+ 	if (IS_ERR(crg))
+ 		return PTR_ERR(crg);
+ 
++	/*
++	 * CRG30 really does carry both clocks and the three soft-reset
++	 * requests, even though the clock driver's comment claims it has
++	 * neither:
++	 *
++	 *   bit 0    vdh_cken           clock enable
++	 *   bit 1    vdhdsp_cken        DSP clock enable
++	 *   bit 4    vdh_all_srst_req   soft reset, whole decoder
++	 *   bit 5    vdh_scd_srst_req   soft reset, stream distributor
++	 *   bit 6    vdh_mfd_srst_req   soft reset, decode core
++	 *   bits 9:8 vdh_clk_sel        clock source select
++	 *
++	 * The bootloader hands CRG30 over as 0x70 -- both clocks gated and all
++	 * three requests raised -- and raises the clocks only for those who ask.
++	 * Measured on this board.
++	 */
++	regmap_update_bits(crg, V5R6_CRG_VDH, BIT(0) | BIT(1),
++			   BIT(0) | BIT(1));
++	regmap_update_bits(crg, V5R6_CRG_VDH, GENMASK(6, 4), 0);
++
+ 	ret = regmap_update_bits(crg, V5R6_CRG_VDH, V5R6_CRG_VDH_SEL,
+ 				 FIELD_PREP(V5R6_CRG_VDH_SEL, 2));
+ 	if (ret)
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h	2026-11-29 23:58:34.667045196 +0800
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h	2026-11-29 23:58:34.667159696 +0800
+@@ -281,6 +281,7 @@
+ void histb_vdec_v5_clocks(struct histb_vdec_v5 *dec, bool on);
+ int histb_vdec_v5_pool_alloc(struct histb_vdec_v5 *dec);
+ void histb_vdec_v5_pool_seed(struct histb_vdec_v5 *dec);
++int histb_vdec_v5_clock_select(struct histb_vdec_v5 *dec);
+ int histb_vdec_v5_launch(struct histb_vdec_v5 *dec, const struct histb_vdec_v5_job *job);
+ void histb_vdec_v5_abort(struct histb_vdec_v5 *dec);
+ 
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c	2026-11-29 23:58:34.667341448 +0800
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c	2026-11-29 23:58:34.667512630 +0800
+@@ -69,6 +69,16 @@
+ int histb_vdec_v5_runtime_resume(struct device *dev)
+ {
+ 	struct histb_vdec_v5 *dec = dev_get_drvdata(dev);
++	int ret;
++
++	/*
++	 * CRG30 has to be set up (clocks raised, reset requests dropped,
++	 * source selected) before the block's own registers can be touched;
++	 * the reset below is the first such access.
++	 */
++	ret = histb_vdec_v5_clock_select(dec);
++	if (ret)
++		dev_warn(dev, "clock_select failed: %d\n", ret);
+ 
+ 	return histb_vdec_v5_reset(dec);
+ }

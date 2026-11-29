@@ -75,6 +75,40 @@ hcrc = zlib.crc32(h) & 0xffffffff
 - 结论：要把驱动做进系统，必须**连内核一起替换**且配置完全一致；而 fnNAS 需要
   主线 6.x 内核，Hi3798MV200 无主线支持，此路不通。
 
+### 5. 主线内核（Linux 7.4.0-rc4）移植状态
+
+在原厂 `4.4.35_ecoo_8208266` 之外，本仓库同时记录了把 **mainline 7.4.0-rc4**
+跑起来的过程与结论。特点：不依赖厂商闭源模块，全部走上游驱动。
+
+**已可用**（详见 [`docs/mainline-bringup-log.md`](docs/mainline-bringup-log.md)）：
+
+| 能力 | 状态 |
+|---|---|
+| 启动 | ✅ 内核 3.4s + 用户态 3.5s，systemd 正常 |
+| 有线网络 | ✅ `hisi-femac` + 内置 PHY |
+| eMMC / TF 卡 | ✅ rootfs 挂在 eMMC，TF 卡可读写 |
+| USB 三控制器 | ✅ xHCI / EHCI / OHCI 同时工作，两物理口互不影响 |
+| USB2 热插拔 | ✅ 靠 udev 规则固定根 hub 唤醒状态解决 |
+| 无线（mt7601u） | ✅ 含小米 `2717:4106` 这类非标准 VID |
+| 无线（RTL8710BU） | ✅ TP-LINK 零 CD 模式 + 缺失固件均已处理 |
+| 蓝牙（CSR） | ✅ 可被发现/配对/绑定，附常驻配对代理 |
+| 启动时间 | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog） |
+
+**已知不可用**（有完整排查记录，非配置问题）：
+
+| 项目 | 结论 |
+|---|---|
+| HDMI 显示输出 | VDP 寄存器窗口对本内核只读不写。已定位并修复 `CRG54 bit30`（置起会把 VDP 按在复位里），修复后读数与 vendor fastboot 完全一致（`VOCTRL=0x8380000b`），但写入仍被丢弃，画面只能沿用 bootloader 遗留帧 |
+| 硬件视频解码 | 驱动可加载（V4L2 stateless、支持 H.264/HEVC/MPEG-2/4），已修正树里错误的 CRG30 注释（实际有 `vdh_cken` + 三个 `srst_req`），但 VDH 块寄存器始终读 0，疑为 TrustZone 安全态门控 |
+| 3D GPU | 内核树无 Mali 驱动，无 `renderD` 节点 |
+
+配套文件：
+
+- `files/config-7.4.0-rc4-final` —— 可复现的完整内核配置
+- `files/ec6109u-mainline.dts` —— 板级 DTS
+- `files/kernel-mainline-7.4.0-rc4.bin` —— 可直接写入 p6 的内核镜像（22.6MB，md5 `1fd073ed0e029ed3b20e62ead80adb14`）
+- `patches/` —— 相对上游的两处实质修改（VDP bit30 / VDEC CRG30）
+
 ## 刷机步骤（已验证成功）
 
 1. U 盘：USB2.0、≤8G（4G 最稳）、FAT32 单分区、簇大小 2048
@@ -94,13 +128,16 @@ docs/kernel-format.md         内核镜像格式详细解析
 docs/wireless.md              无线驱动探索记录
 tools/patch_firmware.py       生成 DDR 适配版 U 盘刷机包
 tools/uimage_crc.py           uImage header CRC 计算/校验
-files/                        小的关键二进制（bootargs.bin / fastboot 等）
+files/                        关键二进制（bootargs / 主线内核镜像 / config / DTS）
+patches/                      相对上游内核的修改补丁
 ```
 
 ## 大文件说明
 
 刷机包 ZIP（300MB+）、内核源码（877MB）、rootfs 镜像（1.1GB）超过 GitHub 单文件
 100MB 限制，未包含在仓库中。可从官方渠道获取：
+
+主线内核镜像（22.6MB）体积在限制之内，已包含在 `files/` 中。
 
 - 官方固件：https://www.ecoo.top/download
 - 适配表：https://www.ecoo.top/histb.html

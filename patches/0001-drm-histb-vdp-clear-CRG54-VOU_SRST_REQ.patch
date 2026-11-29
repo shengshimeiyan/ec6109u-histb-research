@@ -1,0 +1,57 @@
+From: EC6109-U mainline research
+Subject: [PATCH] drm/histb: keep CRG54_VOU_SRST_REQ clear so the VDP answers
+Date: 2026-11-29
+
+Raising CRG54 bit 30 (CRG54_VOU_SRST_REQ) holds the whole VDP block in
+reset on this part: every register in its window reads back 0 and every
+write is dropped, which earlier rounds mistook for a dead PHY.
+
+Measured against the vendor fastboot with U-Boot's "md.l":
+
+    fastboot# md.l 0xf8a220d8 1
+    f8a220d8: 8601004d          <- bit 30 clear
+    fastboot# md.l 0xf8cc0000 8
+    f8cc0000: 8380000b 03000177 <- the window answers
+
+With the bit cleared this kernel reads the same 0x8380000b at VOCTRL and
+vblank interrupts start firing.  The picture itself is still the frame the
+bootloader left behind: writes to the VDP window stay dropped regardless of
+clocks and reset state, so this is a partial fix.
+
+Signed-off-by: research note, not for upstream.
+---
+--- a/drivers/gpu/drm/histb/histb-vdp4.c	2026-11-29 23:58:34.666190234 +0800
++++ b/drivers/gpu/drm/histb/histb-vdp4.c	2026-11-29 23:58:34.666430121 +0800
+@@ -1349,8 +1349,17 @@
+ {
+ 	int ret;
+ 
+-	ret = regmap_update_bits(vdp->crg, CRG54, CRG54_VOU_SRST_REQ,
+-				 CRG54_VOU_SRST_REQ);
++	/*
++	 * CRG54_VOU_SRST_REQ (bit 30) must stay CLEAR on this part: raising it
++	 * holds the VOU block in reset and the whole VDP register file then
++	 * reads back 0 with every write dropped, which is what earlier rounds
++	 * mistook for a dead PHY.  Measured against the vendor fastboot with
++	 * U-Boot's "md.l 0xf8a220d8 1": fastboot keeps the bit clear
++	 * (CRG54 = 0x8601004d) and its VDP window answers
++	 * (0xf8cc0000 = 0x8380000b).  Clearing it here makes this kernel read
++	 * the same 0x8380000b at VOCTRL.
++	 */
++	ret = regmap_update_bits(vdp->crg, CRG54, CRG54_VOU_SRST_REQ, 0);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1385,6 +1394,12 @@
+ 
+ 	histb_vdp4_mark(vdp, 5, HD_CTRL);
+ 
++	/*
++	 * Note: VDPVERSION1 (0x10) reads 0 on this part even in the vendor
++	 * fastboot, so it is not a reset-completion indicator here; VOCTRL
++	 * (0x00) is the word that answers once the block is out of reset.
++	 */
++
+ 
+ 	return 0;
+ }
