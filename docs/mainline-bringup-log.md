@@ -698,3 +698,112 @@ ehci/ohci 共用，`hiclk_enable_usb2()` 一次置起 bit0..6 全部 7 位。
   「hataketsu 在真机上验证过的写法：0x02=0x6c、0x00=0x18…」，
   但那组值实际来自 `hi3798mv300-mainline` 项目，是 **MV300 芯片**的参数。
   引用其他板型的移植经验时，必须先确认芯片型号一致。
+
+## 17. GPU（Mali-450）可用：lima 驱动一直在树里，只是没启用
+
+### 修正一个错误结论
+
+本文档与 README 此前都写着「内核树无 Mali 驱动，无 `renderD` 节点」。
+**这个结论是错的。** 实测：
+
+    drivers/gpu/drm/lima     → 存在（主线 lima 驱动）
+    CONFIG_DRM_LIMA          → # is not set     ← 只是没开
+
+而 SoC 的 GPU 节点也一直在 `hi3798mv200.dtsi` 里，逐字来自上游未合并的
+Yang Xiwen 补丁系列（`815-02-arm64-dts-hisilicon-describe-the-Hi3798MV200-SoC.patch`），
+连 `reg = <0x9200000 0x30000>` 那个 L2 窗口修正的注释都在。
+
+### 改动（只有两处）
+
+1. `CONFIG_DRM_LIMA=y`
+   （依赖 `DRM_SCHED` / `DRM_GEM_SHMEM_HELPER` / `PM_DEVFREQ` /
+   `DEVFREQ_GOV_SIMPLE_ONDEMAND` 由 Kconfig select 自动满足）
+2. 板级 DTS 加 `&gpu { status = "okay"; };`
+
+CMA 64MB 足够，无需改 `reserved-memory`（上游补丁里那个 `sml@c00000`
+是给安全监控的 256KB，与 GPU 无关）。
+
+### 实测结果
+
+启动日志：
+
+    lima f9200000.gpu: gp - mali450 version major 0 minor 0
+    lima f9200000.gpu: pp0 - mali450 version major 0 minor 0
+    lima f9200000.gpu: pp1 - mali450 version major 0 minor 0
+    lima f9200000.gpu: l2_cache0 8K, 4-way, 64byte cache line, 128bit external bus
+    lima f9200000.gpu: l2_cache1 64K, 4-way, 64byte cache line, 128bit external bus
+    lima f9200000.gpu: bus rate = 200000000
+    lima f9200000.gpu: mod rate = 200000000
+    [drm] Initialized lima 1.1.0 for f9200000.gpu on minor 0
+
+设备节点：
+
+    /dev/dri/card0
+    /dev/dri/renderD128
+
+`pp0` 与 `pp1` 都被识别，证明上游补丁声明的 2 个像素处理器是对的。
+
+### 真实渲染验证（不只是 probe 成功）
+
+`tools/lima-test.c`：用 EGL **surfaceless** 平台建上下文（不需要任何
+显示设备或 KMS），跑 GLES2 画一个三角形并 `glReadPixels` 读回中心像素。
+
+    EGL: Mesa Project / 1.4
+    GL_RENDERER: Mali450
+    GL_VERSION : OpenGL ES 2.0 Mesa 20.3.5
+    中心像素 RGBA = 64 191 127 255
+    结果: GPU 渲染验证通过
+
+期望 `gl_FragColor = vec4(0.25, 0.75, 0.5, 1.0)` 量化到 8 位为
+`(64, 191, 127, 255)`，实测**逐字节相符**。连续两次运行结果一致，
+无 dmesg 报错，`systemctl --failed` 为空，负载正常。
+
+这证明 GPU 真的接收并执行了命令流，而不是「驱动加载成功」。
+
+### 构建与运行测试
+
+设备侧需要（Debian 11 bullseye）：
+
+    apt-get install -y --no-install-recommends \
+        libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri \
+        libegl1-mesa-dev libgles2-mesa-dev gcc libc6-dev
+    gcc -O2 -o lima-test lima-test.c -lEGL -lGLESv2
+    ./lima-test
+
+关键点：`libgl1-mesa-dri` 才提供 gallium 后端
+（`/usr/lib/aarch64-linux-gnu/dri/lima_dri.so`），
+只装 `libegl-mesa0` 是没有渲染后端的。
+
+### 已安装的驱动信息
+
+    GL_RENDERER: Mali450
+    GL_VERSION : OpenGL ES 2.0 Mesa 20.3.5
+    内核: lima 1.1.0
+
+### 仍存在的限制
+
+- **没有 devfreq 节点**：DTS 的 gpu 节点没有 `operating-points-v2`，
+  所以固定跑在 `bus rate = 200000000`（200MHz），无法调频。
+  mv300 项目有 GPU OPP 补丁（`0011-arm64-dts-hisilicon-fit-the-Hi3798MV200-OPPs-to-the-CPU-PLL.patch`）
+  可参考；加 OPP 需要同时配 `vdd-gpu` 调压，风险较高，暂未做。
+- **不能直接上屏**：lima 只是 GPU，输出仍需要显示控制器（VDP），
+  而 VDP 寄存器写入被硬件丢弃（见第 13 节）。要显示需另走
+  `simple-framebuffer` 通路。
+- 目前只有 OpenGL ES 2.0（Mali-450 的硬件上限，符合预期）。
+
+### 为什么这条比 VDEC 有希望
+
+对比第 14 节的 VDEC：VDEC 是**硬件块寄存器读回 0**（疑 TrustZone 门控），
+从 Linux 侧无解。而 GPU 的寄存器窗口完全正常响应——lima 一 probe 就把
+gp/pp0/pp1/L2 的版本号与 cache 参数全读出来了，说明这个块不受同样的限制。
+
+### 附带：两个环境坑（Debian 11 rootfs 侧）
+
+排查过程中遇到，均与 GPU 无关但会挡住 apt：
+
+1. **DNS 失效**：`/etc/resolv.conf` 软链到 `/run/systemd/resolve/resolv.conf`，
+   而 `systemd-resolved` 空转不解析。修法同第 5 节：停掉 resolved，
+   把 `/etc/resolv.conf` 写成实体文件。
+2. **系统时钟错乱**：盒子时间停在 2024-05-27（差 438 天），
+   导致 apt 报 `Release file ... is not valid yet (invalid for another 438d)`。
+   用 `date -u -s` 校时后 apt 正常。

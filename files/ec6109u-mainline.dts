@@ -33,7 +33,7 @@
 	 */
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "model=mv200 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000,115200n8 root=/dev/mmcblk0p9 rootfstype=ext4 rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off drm.edid_firmware=HDMI-A-1:edid/xmi.bin";
+		bootargs = "model=mv200 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000,115200n8 root=/dev/mmcblk0p9 rootfstype=ext4 rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off netconsole=6666@192.168.1.6/eth0,6666@192.168.1.10/44:85:00:87:6f:ae ignore_loglevel";
 	};
 
 	memory@0 {
@@ -51,10 +51,9 @@
 	/*
 	 * 取 dtsi 原本的四个时钟：BUS + HST_PHY + UTMI0 + UTMI1。
 	 *
-	 * 这里曾经把 HST_PHY 换成 48M，理由是“dtsi 只列了 BUS/12M/48M，
-	 * 漏掉 HST_PHY 与 UTMI0/UTMI1”。但 dtsi 实际列的就是
-	 *   BUS + HST_PHY + UTMI0 + UTMI1（hi3798mv200.dtsi:871-874）
-	 * 注解描述的是一份并不存在的旧版内容。那处改动有两个实际代价：
+	 * 这里曾经把 HST_PHY 换成 48M，理由是“dtsi 只列了 BUS/12M/48M”。
+	 * 但 dtsi 实际列的就是 BUS + HST_PHY + UTMI0 + UTMI1，注释描述的
+	 * 是一份并不存在的旧版内容。而那处改动有个实际代价：
 	 *
 	 *   - HST_PHY 是 CRG46 bit4，全树只有 dtsi 的 ehci 节点引用它一次。
 	 *     覆盖成 48M 后没有任何节点再引用它，bit4 无人使能。
@@ -63,11 +62,9 @@
 	 *     任何额外效果。
 	 *
 	 * 厂商 4.4 的 hiclk_enable_usb2() 是一次把 CRG46 的 bit0..6 全部置起
-	 * 的（两个控制器共用同一个“寄存器即时钟”），不存在单边漏使能。
-	 * 主线拆成逐位门控后，必须保证每个门控都有消费者，否则就恢复 dtsi
-	 * 原本的分配。
+	 * 的，两个控制器共用同一个“寄存器即时钟”，不存在单边漏使能。
+	 * 因此恢复 dtsi 的分配，把 bit4 还给 HST_PHY。
 	 *
-	 * 时钟 ID 对照：BUS=63(0x3f) HST_PHY=67(0x43) UTMI0=68(0x44) UTMI1=69(0x45)
 	 * ehci_platform 最多取 4 个时钟（EHCI_MAX_CLKS）。
 	 */
 	clocks = <&crg HI3798MV200_USB2_BUS_CLK>,
@@ -185,6 +182,22 @@
 	status = "okay";
 };
 
+/*
+ * Mali-450 GPU，走主线 lima 驱动。
+ *
+ * 节点本体在 dtsi 里，逐字来自上游未合并的 Yang Xiwen 补丁系列
+ * （815-02-arm64-dts-hisilicon-describe-the-Hi3798MV200-SoC.patch），
+ * 其中 reg = <0x9200000 0x30000> 是对着 lima 的 Mali-450 寄存器表算过的：
+ * l2_cache0 在偏移 0x10000、dlbu 在 0x14000，64 KiB 窗口正好停在 L2 开头，
+ * lima_l2_cache_init() 会读到窗口外的第一个字并 fault。
+ *
+ * 这里只把它打开。lima 不需要显示控制器，提供的是渲染节点
+ * /dev/dri/renderD128，可用于离屏渲染；上屏仍需另想办法。
+ */
+&gpu {
+	status = "okay";
+};
+
 &wdg0 {
 	status = "okay";
 };
@@ -260,17 +273,21 @@
 };
 
 /*
- * 显示输出：VDP（v4 引擎）→ HDMI 发送器。
- * dtsi 里两个节点默认 disabled，且 vdp 的 port@0 → hdmi 的 port@0 端点
- * 已经在 dtsi 里用 remote-endpoint 连好（vdp_out_hdmi ↔ hdmi_in_vdp），
- * 这里只需打开，不能再改端口结构。
+ * 显示输出保持 disabled。两层原因：
+ * 1. VDP 寄存器窗口对本内核只读不写（TrustZone 门控，见
+ *    known_good/rootfs-changes.md 第 13 节），画面出不来；
+ * 2. 更严重的是：中断 ack 写不进 VO_MSKINTSTA，挂起位永远清不掉，
+ *    VDP 每秒产生几千次"unexpected status"中断（01/10/20/04/40 循环，
+ *    rate-limit 合并 1491 次回调实测），长时间网络传输时 CPU 被中断
+ *    风暴拖死，整机失联（需断电恢复）。不 probe 就没有 IRQ，风暴消失。
+ * HDMI 发送器跟着 VDP 一起关：它的下游没有数据源，开着只会白费。
  */
 &vdp {
-	status = "okay";
+	status = "disabled";
 };
 
 &hdmi {
-	status = "okay";
+	status = "disabled";
 };
 
 /*
