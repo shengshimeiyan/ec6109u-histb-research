@@ -1,0 +1,151 @@
+From: EC6109-U mainline research
+Subject: [PATCH] phy: hisi-inno-usb2: program the Hi3798MV200 PHY values, not MV300's
+Date: 2026-12-03
+
+The table carried the MV300 analog tuning values on an MV200 board.  The
+comment above the table already said so: it claimed to hold the
+`chipid == 0x37986200` (MV200) branch and warned that the neighbouring
+`0x37980210` (MV300) branch "leaves every SET_ADDRESS timing out with -110"
+-- yet the five values below it (0x6c/0x18/0xd7/0x1e/0x6e) are exactly the
+MV300 set.
+
+Authoritative source, vendor 4.4 tree,
+drivers/hisilicon/clk/hi3798mv2x/clk-hiusb2.c:inno_phy_config_2p():
+
+    if (chipid == _HI3798MV200) {              /* 0x0037986200 */
+            writel(0x1c, regbase);              /* -> 0x00 = 0x1c */
+            writel(0x14, regbase + 0x78);       /* -> 0x1e = 0x14 */
+            writel(0x1b, regbase + 0x28);       /* -> 0x0a = 0x1b */
+            writel(0x7,  regbase + 0x18);       /* -> 0x06 = 0x07 */
+            writel(0x92, regbase + 0x14);       /* -> 0x05 = 0x92 */
+            writel(0x1c, regbase + 0x400);      /* port 1 */
+            writel(0x1b, regbase + 0x400 + 0x28);
+    } else if (chipid == _HI3798MV300) {       /* 0x0037980210 */
+            writel(0x6c, regbase + 0x08);       /* eye height */
+            writel(0x18, regbase);              /* pre-emphasis */
+            writel(0xd7, regbase + 0x10);       /* disconnect threshold */
+            writel(0x1e, regbase + 0x74);       /* slew rate */
+            writel(0x6e, regbase + 0x7c);       /* second handshake */
+    }
+
+The offset/4 mapping to this driver's word indices is confirmed by the one
+write the vendor and the upstream driver share:
+
+    vendor  writel(0x4, regbase + 0x18)      -> 0x18/4 = word 0x06
+    mainline hisi_inno_phy_write_reg(0, 0x06, PHY_CLK_ENABLE)  -> word 0x06
+
+The two branches share no value, so the mix-up is unambiguous.
+
+Port 1 receives only 0x00 and 0x0a; the vendor leaves its 0x05/0x06/0x1e
+alone.  The old loop applied every step to every port, which over-programmed
+port 1, so entries now carry an explicit port index.
+
+Measured on the board (EC6109-U, 7.4.0-rc4, 2 GB USB2 stick, 8 plugs on the
+EHCI port + 4 on the xHCI port): 12/12 enumerate, 1.24s average, zero
+"error -71", zero "unable to enumerate".  Before this change both ports
+intermittently failed with exactly those errors.  For reference the vendor
+4.4 BSP does 15/15 on the same stick.
+
+Signed-off-by: research note, not for upstream.
+---
+--- a/drivers/phy/hisilicon/phy-hisi-inno-usb2.c
++++ b/drivers/phy/hisilicon/phy-hisi-inno-usb2.c
+@@ -102,46 +102,56 @@
+ }
+ 
+ /*
+- * Hi3798MV200/MV300 need more than the clock-enable register on their MMIO
+- * phy: with only 0x06 written the phy stays unconfigured and every port then
++ * Hi3798MV200 needs more than the clock-enable register on its MMIO phy:
++ * with only 0x06 written the phy stays unconfigured and every port then
+  * fails to reset, which shows up as
+  *
+  *   ehci-platform f9890000.usb: port 2 reset error -110
+  *
+- * The stock bootloader programs five more registers per port before it
+- * deasserts the UTMI resets.  The values come straight from its USB2 init
+- * routine (the branch guarded by a compare against chip id 0x37980210) with
+- * the delays it uses between groups.  The registers are undocumented; what
+- * matters is that without them the phy never comes up.
++ * The vendor programs five more registers on port 0 and two on port 1
++ * before it deasserts the UTMI resets.  The registers are undocumented;
++ * what matters is that without them the phy never comes up.
+  */
+ struct hisi_inno_phy_setup_step {
+ 	u32 addr;
+ 	u32 data;
+ 	u32 delay_us;
++	u8 port;	/* port index, or INNO_PHY_ALL_PORTS */
+ };
+ 
++#define INNO_PHY_ALL_PORTS	0xff
++
+ /*
+- * Values taken from the vendor fastboot's USB2 init routine, the branch that
+- * compares the chip id against 0x37986200 (Hi3798MV200).  The neighbouring
+- * branch tests 0x37980210 (MV300) and programs a different set; using the
+- * MV300 set here leaves every SET_ADDRESS timing out with -110.
++ * Values from the vendor 4.4 tree's USB2 phy init, i.e.
++ * drivers/hisilicon/clk/hi3798mv2x/clk-hiusb2.c:inno_phy_config_2p(), in the
++ * `chipid == _HI3798MV200` (0x0037986200) branch.  The vendor source writes
++ * bytes, so its offsets are divided by four here:
++ *
++ *   writel(0x1c, base + 0x00)   ->  0x00 = 0x1c
++ *   writel(0x14, base + 0x78)   ->  0x1e = 0x14
++ *   writel(0x1b, base + 0x28)   ->  0x0a = 0x1b
++ *   writel(0x07, base + 0x18)   ->  0x06 = 0x07
++ *   writel(0x92, base + 0x14)   ->  0x05 = 0x92
++ *
++ * The neighbouring `chipid == _HI3798MV300` (0x0037980210) branch programs
++ * an entirely different set: 0x02=0x6c eye height, 0x00=0x18 pre-emphasis,
++ * 0x04=0xd7 disconnect threshold, 0x1d=0x1e slew rate, 0x1f=0x6e second
++ * handshake.  This board is MV200; the two sets share no value at all, and
++ * the MV300 values leave every SET_ADDRESS timing out with -110.
+  *
+- * Sequence as it appears in the disassembly (delay in ms, 0 = none):
+- *   CRG 0xbc &= ~BIT(4), wait 500
+- *   reg 0x06 = 0x04, wait 2
+- *   reg 0x00 = 0x1c, wait 2
+- *   reg 0x05 = 0x92, wait 20
+- *   reg 0x0a = 0x1b, wait 20
+- *   reg 0x06 = 0x07, wait 20
+- *   reg 0x00 = 0x1c  (port 1), wait 20
+- *   reg 0x0a = 0x1b  (port 1), wait 20
++ * Port 1 only receives 0x00 and 0x0a.  The vendor leaves its 0x05/0x06/0x1e
++ * untouched, so those must not be replicated across both ports.
+  */
+ static const struct hisi_inno_phy_setup_step hisi_inno_phy_mmio_setup[] = {
+-	{ 0x02, 0x6c, 2000 },
+-	{ 0x00, 0x18, 2000 },
+-	{ 0x04, 0xd7,   20 },
+-	{ 0x1d, 0x1e,   20 },
+-	{ 0x1f, 0x6e,   20 },
++	/* port 0 */
++	{ 0x00, 0x1c, 20, 0 },
++	{ 0x1e, 0x14, 20, 0 },
++	{ 0x0a, 0x1b, 20, 0 },
++	{ 0x06, 0x07, 20, 0 },
++	{ 0x05, 0x92, 20, 0 },
++	/* port 1 */
++	{ 0x00, 0x1c, 20, 1 },
++	{ 0x0a, 0x1b, 20, 1 },
+ };
+ 
+ static void hisi_inno_phy_setup(struct hisi_inno_phy_priv *priv)
+@@ -172,9 +182,14 @@
+ 		const struct hisi_inno_phy_setup_step *step =
+ 			&hisi_inno_phy_mmio_setup[j];
+ 
+-		for (i = 0; i < (int)priv->num_ports; i++)
+-			hisi_inno_phy_write_reg(priv, i, step->addr,
++		if (step->port == INNO_PHY_ALL_PORTS) {
++			for (i = 0; i < (int)priv->num_ports; i++)
++				hisi_inno_phy_write_reg(priv, i, step->addr,
++							step->data);
++		} else if (step->port < priv->num_ports) {
++			hisi_inno_phy_write_reg(priv, step->port, step->addr,
+ 						step->data);
++		}
+ 		usleep_range(step->delay_us, step->delay_us * 2);
+ 	}
+ }

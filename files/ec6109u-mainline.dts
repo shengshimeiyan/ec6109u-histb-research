@@ -49,20 +49,32 @@
 &ehci {
 	status = "okay";
 	/*
-	 * dtsi 只列了 BUS / 12M / 48M 三个时钟，漏掉了 PHY 必须的
-	 * HST_PHY(60M) 与 UTMI0/UTMI1(60M)。UTMI 时钟被门控时，
-	 * PHY 只能做模拟层检测、无法收发数据，表现为：
-	 *   usb 3-1: new high-speed USB device number 4 using ehci-platform
-	 *   usb 3-1: device descriptor read/64, error -110
-	 *   usb 3-1: device not accepting address 4, error -110
-	 * ehci_platform 最多取 4 个时钟（EHCI_MAX_CLKS），故取
-	 * BUS + 48M + UTMI0 + UTMI1。
+	 * 取 dtsi 原本的四个时钟：BUS + HST_PHY + UTMI0 + UTMI1。
+	 *
+	 * 这里曾经把 HST_PHY 换成 48M，理由是“dtsi 只列了 BUS/12M/48M，
+	 * 漏掉 HST_PHY 与 UTMI0/UTMI1”。但 dtsi 实际列的就是
+	 *   BUS + HST_PHY + UTMI0 + UTMI1（hi3798mv200.dtsi:871-874）
+	 * 注解描述的是一份并不存在的旧版内容。那处改动有两个实际代价：
+	 *
+	 *   - HST_PHY 是 CRG46 bit4，全树只有 dtsi 的 ehci 节点引用它一次。
+	 *     覆盖成 48M 后没有任何节点再引用它，bit4 无人使能。
+	 *   - 加进来的 48M 是冗余的：它已由 ohci 节点（BUS+12M+48M）引用，
+	 *     clk 框架对同一个 gate clk 对象做 refcount，多一个使用者没有
+	 *     任何额外效果。
+	 *
+	 * 厂商 4.4 的 hiclk_enable_usb2() 是一次把 CRG46 的 bit0..6 全部置起
+	 * 的（两个控制器共用同一个“寄存器即时钟”），不存在单边漏使能。
+	 * 主线拆成逐位门控后，必须保证每个门控都有消费者，否则就恢复 dtsi
+	 * 原本的分配。
+	 *
+	 * 时钟 ID 对照：BUS=63(0x3f) HST_PHY=67(0x43) UTMI0=68(0x44) UTMI1=69(0x45)
+	 * ehci_platform 最多取 4 个时钟（EHCI_MAX_CLKS）。
 	 */
 	clocks = <&crg HI3798MV200_USB2_BUS_CLK>,
-		 <&crg HI3798MV200_USB2_48M_CLK>,
+		 <&crg HI3798MV200_USB2_HST_PHY_CLK>,
 		 <&crg HI3798MV200_USB2_UTMI0_CLK>,
 		 <&crg HI3798MV200_USB2_UTMI1_CLK>;
-	clock-names = "bus", "48m", "utmi0", "utmi1";
+	clock-names = "bus", "phy", "utmi0", "utmi1";
 };
 
 &emmc {

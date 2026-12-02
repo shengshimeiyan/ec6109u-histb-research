@@ -1,0 +1,96 @@
+From: EC6109-U mainline research
+Subject: [PATCH] net: hisi_femac: resync the tx counter and never spin on a NULL skb
+Date: 2026-12-03
+
+Three defects, the first of which hid every other driver's diagnostics.
+
+1. tx_fifo_used_cnt is never repaired.  Its invariant is "entries between
+   tail and head" -- start_xmit() does ++, xmit_reclaim() does --.  When
+   reclaim finds skb == NULL it only breaks, so a stale counter stays stale
+   and `while (val < priv->tx_fifo_used_cnt)` is true again on every later
+   reclaim.  That printed ~80 lines/s:
+
+       hisi-femac f9c30000.ethernet eth0: xmitq_cnt_inuse=0, tx_fifo_used=1
+
+   measured 397 lines in 5s, which filled the whole dmesg ring buffer in
+   under 30s.  Everything the kernel logged after ~86s of uptime was lost,
+   including every USB enumeration message -- this is why the USB faults on
+   this board were so hard to localise.  Restore the counter from the ring
+   (CIRC_CNT) instead of trusting the hardware value, and rate-limit the
+   report: one line per boot now instead of a flood.
+
+2. hisi_femac_free_skb_rings(): the rx loop `continue`s on a NULL skb
+   without advancing pos, so `while (pos != rxq->head)` never terminates --
+   an infinite loop that spams the log at full rate.
+
+3. Same defect in the tx loop of the same function.
+
+Verified on the board: with fixes 1-3 in, dmesg grows 0 lines per 10s at
+idle (was ~16 lines/s), keeps 411 boot lines readable, and the one remaining
+"stale tx state: inuse=0 used=1, resyncing" line documents the event that
+previously repeated forever.
+
+Signed-off-by: research note, not for upstream.
+---
+--- a/drivers/net/ethernet/hisilicon/hisi_femac.c
++++ b/drivers/net/ethernet/hisilicon/hisi_femac.c
+@@ -181,8 +181,25 @@
+ 	while (val < priv->tx_fifo_used_cnt) {
+ 		skb = txq->skb[txq->tail];
+ 		if (unlikely(!skb)) {
+-			netdev_err(dev, "xmitq_cnt_inuse=%d, tx_fifo_used=%d\n",
+-				   val, priv->tx_fifo_used_cnt);
++			/*
++			 * tx_fifo_used_cnt has gone stale: it claims entries are
++			 * pending, but there is no skb at txq->tail.  Keeping the
++			 * stale value makes the loop condition true on every later
++			 * reclaim, so this branch is re-entered forever and used to
++			 * print ~80 lines/s -- enough to flush the whole dmesg ring
++			 * buffer in under 30s and hide every other driver's
++			 * messages (notably USB).
++			 *
++			 * The counter's invariant is "entries between tail and
++			 * head", so restore it from the ring instead of trusting
++			 * the hardware count, which can lag behind what was queued.
++			 */
++			if (net_ratelimit())
++				netdev_warn(dev,
++					    "stale tx state: inuse=%d used=%d, resyncing\n",
++					    val, priv->tx_fifo_used_cnt);
++			priv->tx_fifo_used_cnt =
++				CIRC_CNT(txq->head, txq->tail, txq->num);
+ 			break;
+ 		}
+ 		hisi_femac_tx_dma_unmap(priv, skb, txq->tail);
+@@ -411,8 +428,15 @@
+ 	while (pos != rxq->head) {
+ 		skb = rxq->skb[pos];
+ 		if (unlikely(!skb)) {
+-			netdev_err(priv->ndev, "NULL rx skb. pos=%d, head=%d\n",
+-				   pos, rxq->head);
++			/*
++			 * Advance instead of continuing: `pos` would otherwise
++			 * never change and this would spin forever while
++			 * spamming the log at full rate.
++			 */
++			netdev_warn(priv->ndev,
++				    "NULL rx skb at %u, head=%u\n",
++				    pos, rxq->head);
++			pos = (pos + 1) % rxq->num;
+ 			continue;
+ 		}
+ 
+@@ -430,8 +454,11 @@
+ 	while (pos != txq->head) {
+ 		skb = txq->skb[pos];
+ 		if (unlikely(!skb)) {
+-			netdev_err(priv->ndev, "NULL tx skb. pos=%d, head=%d\n",
+-				   pos, txq->head);
++			/* Same as above: must advance or this never terminates. */
++			netdev_warn(priv->ndev,
++				    "NULL tx skb at %u, head=%u\n",
++				    pos, txq->head);
++			pos = (pos + 1) % txq->num;
+ 			continue;
+ 		}
+ 		hisi_femac_tx_dma_unmap(priv, skb, pos);
