@@ -807,3 +807,79 @@ gp/pp0/pp1/L2 的版本号与 cache 参数全读出来了，说明这个块不�
 2. **系统时钟错乱**：盒子时间停在 2024-05-27（差 438 天），
    导致 apt 报 `Release file ... is not valid yet (invalid for another 438d)`。
    用 `date -u -s` 校时后 apt 正常。
+
+## 18. 温度传感器已启用（含两处踩坑：cell 数与基址）
+
+### 结论
+
+`/sys/class/thermal/thermal_zone0/temp` 现在可用，读数真实随负载变化：
+
+    空闲（连续 3 次）: 68°C / 68°C / 68°C
+    4 线程满载 30 秒 : 99°C
+    停载 5 秒后      : 92°C（回落中）
+
+zone type = `soc-thermal`。原来 `/sys/class/thermal/` 是空目录。
+
+### 改动
+
+1. 应用 `patches/0005-thermal-hisilicon-add-the-Hi3798MV200-MV300-temperature-sensor.patch`
+   （来自 hataketsu/hi3798mv300-mainline，作者已在 MV300 真机验证过：
+   idle 56-58°C、四线程负载 70-72°C）。
+2. `CONFIG_HI3798_THERMAL=y`。**必须是 `=y` 不能是 `=m`** —— 这套精简
+   Debian rootfs 没有 `/lib/modules`，模块等于没装；原来树里的
+   `CONFIG_HISI_THERMAL=m`（那是 Hi6220/Hi3660 的另一个传感器）已禁用。
+3. 板级 DTS 加 `tsensor` 节点 + `thermal-zones`。
+
+驱动细节：读 PMC 的 `CTRL(0x28)` / `DATA(0x30)` 寄存器，使能后等 16ms，
+采 8 个 10-bit 样本做线性拟合
+（`milliC = ((avg - 125) * 165 / 806 - 40) * 1000`）。
+
+### 两处踩坑（都很典型）
+
+**坑 1：根节点 cell 数不匹配**
+
+第一次写 `reg = <0x8a23000 0x1000>`（2 个 cell），probe 报：
+
+    hi3798-thermal ...: error -EINVAL: invalid resource (null)
+    设备名变成 8a2300000001000.tsensor
+
+原因：根节点是 `#address-cells = <2> / #size-cells = <2>`，
+`reg` 必须是 **4 个 cell**（地址 high/low + 长度 high/low）。
+正确写法：
+
+    reg = <0x0 0xf8a23000 0x0 0x1000>;
+
+**坑 2：基址少了高位 `0xf`（这个错误来自上游补丁本身）**
+
+第二次写成 `reg = <0x0 0x8a23000 0x0 0x1000>`，probe 报：
+
+    error -EBUSY: can't request region [mem 0x08a23000-0x08a23fff]
+
+`/proc/iomem` 显示真实地址空间是 `f8a2xxxx`：
+
+    f8a21000-f8a21107 : pinctrl@8a21000
+    f8a22000-f8a22fff : clock-reset-controller@8a22000    ← CRG
+
+温度传感器 PMC 在紧邻的 **`0xf8a23000`**，不是 `0x8a23000`。
+mv300 项目补丁和它的 DTS 里都写成了 `0x8a23000`（丢了高位 `f`），
+但它自己的 `docs/hardware.md` 写的是 `0xf8a23020` —— 文档才是对的。
+**照抄上游补丁也要交叉验证。**
+
+### 一处有意的简化
+
+上游补丁的 thermal-zone 带 95°C(passive)/105°C(critical) trip。
+本板暂无 cooling map（cpufreq 在这个 SoC 上改频不生效，见 mv300 补丁注释），
+而 critical trip 会直接断电。为避免误读触发关机，**本次只启用读数，
+没加 trip 点**。启动日志里会有一条无害提示：
+
+    thermal_sys: No trip points found for tsensor@f8a23000 id=0
+
+等长期读数稳定后，可考虑加回 95°C passive 告警（先不要 critical）。
+
+### 顺带说明
+
+- 内核配置 `CONFIG_THERMAL=y` 与各 governor 本来就开，只是没有 sensor 驱动。
+- 未加载的 `CONFIG_HISI_THERMAL=m` 是给 Hi6220/Hi3660 用的另一个驱动，
+  与本 SoC 无关，已禁用。
+- 空闲 68°C 看似偏高，但这是被动散热机顶盒的正常值；
+  满载 99°C 也印证了温度监控的必要性。

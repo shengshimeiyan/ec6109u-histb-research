@@ -40,6 +40,32 @@
 		device_type = "memory";
 		reg = <0x0 0x0 0x0 0x40000000>; /* 1 GiB DDR3 */
 	};
+
+	/*
+	 * PMC 里的温度传感器。厂商 DTB 只写了一个没有 reg 的
+	 * `hisi-sensor@0 { compatible = "arm,hisi-thermal"; }`，
+	 * 因为 vendor 驱动把地址硬编码了。这里的窗口来自补丁作者从
+	 * HiSTBLinux BSP 的 hi3798cvx-thermal.c 取出的 0x8a23000。
+	 *
+	 * thermal zone 先只做监控：不带 critical trip，避免读到异常值时
+	 * 内核直接把板子断电。等读数稳定后再决定是否加 95/105°C 的 trip。
+	 */
+	tsensor: tsensor@f8a23000 {
+		compatible = "hisilicon,hi3798mv200-tsensor";
+		/* 根节点是 address/size cells = <2 2>，reg 必须是 4 个 cell。
+		 * 基址是 0xf8a23000（紧邻 0xf8a22000 的 CRG），不是 0x8a23000。
+		 */
+		reg = <0x0 0xf8a23000 0x0 0x1000>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&tsensor>;
+		};
+	};
 };
 
 &combphy {
