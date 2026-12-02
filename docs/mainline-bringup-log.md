@@ -883,3 +883,90 @@ mv300 项目补丁和它的 DTS 里都写成了 `0x8a23000`（丢了高位 `f`�
   与本 SoC 无关，已禁用。
 - 空闲 68°C 看似偏高，但这是被动散热机顶盒的正常值；
   满载 99°C 也印证了温度监控的必要性。
+
+## 19. DDR52 相位实验：找到厂商真值，但仍会间歇性 Data timeout，已回滚
+
+### 背景
+
+本文档此前记录「DDR52 与 HS200 不可靠，退回 SDR 高速模式」，但只笼统
+归因为「clk-phase 不适配走线」。本次实验把相位问题精确定位了。
+
+### 厂商真值（3.3V 分支）
+
+主线 dtsi 写的是 `clk-phase-mmc-ddr52 = <90 90>`（采样 90° / 驱动 90°）。
+
+厂商 4.4 源码 `drivers/mmc/host/himciv300/himci_hi3798mv2x.c:
+himciv300_set_phase_hi3798mv200()` 对 DDR52 按 IO 电压分支：
+
+    regval |= SDIO_DRV_PS_90_45;              /* 驱动 90°/45° 编码，实际 45° */
+    if (iovoltage == EMMC_IO_VOL_1_8V)
+        regval |= SDIO_SAP_PS_90_45;          /* 1.8V: 采样 90° */
+    else
+        regval |= SDIO_SAP_PS_45_22DOT5;      /* 3.3V: 采样 45° */
+
+本板 eMMC 信号电压是 **3.3V**（`signal voltage: 0 (3.30 V)`），
+所以正确相位应是**采样 45° / 驱动 45°**，即 `<45 45>`。
+宏定义确认：`0b001<<12` = 45/22.5°，`0b010<<12` = 90/45°。
+
+另外，DDR52 生效还需要设备树里声明 `mmc-ddr-3_3v`（内核 `mmc_of_parse()`
+据此置 `MMC_CAP_3_3V_DDR`）；只写 `mmc-ddr-1_8v` 在 3.3V 下不会选 DDR52。
+
+### 改动
+
+板级 DTS 覆盖：
+
+    clk-phase-mmc-ddr52 = <45 45>;
+    mmc-ddr-3_3v;
+
+内核驱动不用改（主线 `dw_mmc-hi3798mv200.c` 已正确解析 clk-phase 并有
+HS200 tuning）。
+
+### 实测：能启动、能跑、速度提升，但**不稳定**
+
+成功启动时的状态：
+
+    timing spec: 8 (mmc DDR52)
+    clock: 50000000 Hz
+    mmc_sample=45 / mmc_drive=45        ← 厂商真值生效
+    data timeout: 0（启动初期）
+
+速度对比（O_DIRECT，排除缓存）：
+
+| 模式           | 读                    | 写                  |
+| -------------- | --------------------- | ------------------- |
+| SDR high-speed | 45.7 MB/s             | 13.8 MB/s           |
+| DDR52          | **83.0 MB/s**（+82%） | 13.1 MB/s（无改善） |
+
+20MB × 3 轮随机数据写→读→md5 校验全部一致。
+
+**但**，后续一次启动在 45 秒后出现：
+
+    [   45.302354] dwmmc_hi3798mv200 f9830000.mmc: Data timeout, state 3
+
+而且同样的镜像曾有一次启动失败（网络不通、需重新上电）。这种间歇性
+正是最初记录 DDR52 问题时的现象。相位修正解决了「一定失败」，但没有
+解决「偶尔失败」。
+
+### 结论：回滚到 SDR，保留相位发现
+
+写性能本来就没提升（13MB/s 是 eMMC 自身写入瓶颈，不在总线上），
+DDR52 的唯一收益是读速 +82%，代价是间歇性 `Data timeout`。
+对 NAS 用途，数据可靠性优先，**已回滚到 SDR 稳定版**
+（`rollback-44/p6_7.4_thermal_SDR_stable.bin`），
+回滚后确认：SDR、零错误、GPU/温度正常、失败服务 0。
+
+### 遗留问题
+
+如果要根治 DDR52，方向不再是相位（相位已用厂商真值），而可能是：
+- `hisilicon,sap-dll-reg`（CRG 0x39c）的 DLL 配置，主线驱动只做了
+  enable/disable tuning，没复刻厂商对 DLL 的完整初始化；
+- 驱动强度 / IO 时序（厂商 himci 驱动还有一组 drive strength 配置）；
+- 换卡验证（这颗是 004G60，256GB 以内的老 eMMC）。
+
+HS200 仍未测试：需要 1.8V 电压切换，风险高，且与本案无关。
+
+### 文件
+
+实验镜像保留在 `mainline-work/ec6109u-ddr52.bin`（未提交到仓库，
+因为不稳定）；实验用的 DTS 改动已回滚，仓库里的
+`files/ec6109u-mainline.dts` 保持 SDR 配置，只把本节的相位发现记入文档。
