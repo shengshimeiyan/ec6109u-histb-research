@@ -1,0 +1,179 @@
+# simple-framebuffer 可行性研究（EC6109-U / Hi3798MV200）
+
+> 状态：**研究阶段，未实施、未刷机、未改设备**。
+> 目的：评估能否绕过 VDP 寄存器写入被丢弃的问题，让 HDMI 出画面。
+
+## 核心思路
+
+VDP 显示控制器在本内核下**寄存器写入被硬件丢弃**（见 mainline-bringup-log
+第 13 节），所以主线 VDP 驱动无法 probe，画面只能沿用 bootloader 遗留帧。
+
+但 `simple-framebuffer` 是**另一条完全不同的路**：
+
+1. 它**完全不碰 VDP 寄存器**，不 probe 任何显示驱动。
+2. 它假设"firmware/bootloader 已经把显示硬件配置成从某块内存扫描输出"。
+3. 内核只需把那块物理内存声明成 `simple-framebuffer` 节点，就能挂上
+   `/dev/fb0`（`CONFIG_DRM_SIMPLEDRM` + `CONFIG_DRM_FBDEV_EMULATION`）。
+4. 往那块内存写像素 = 直接改屏幕内容（VDP 的 DMA 会自己读走）。
+
+关键前提：**bootloader 的 VDP 扫描输出循环在内核启动后依然存活**。
+本板符合这个前提的证据：仓库记录"画面只能沿用 bootloader 遗留帧",
+说明那帧确实还在被扫描输出。
+
+## 绑定要求（来自内核文档 Documentation/devicetree/bindings/display/simple-framebuffer.yaml）
+
+节点必须是 `chosen` 的子节点，命名 `framebuffer@<address>`。必需属性：
+
+| 属性               | 含义                   |
+| ------------------ | ---------------------- |
+| `compatible`       | `"simple-framebuffer"` |
+| `reg`              | 帧缓冲的物理地址和大小 |
+| `width` / `height` | 像素宽高               |
+| `stride`           | 每行字节数             |
+| `format`           | 像素格式（见下）       |
+
+支持的格式（枚举值）：
+    a1r5g5b5, a2r10g10b10, a8b8g8r8, a8r8g8b8, r5g6b5, r5g5b5a1,
+    r8g8b8, x1r5g5b5, x2r10g10b10, x8r8g8b8, x8b8g8r8
+
+示例结构：
+
+    / {
+    	chosen {
+    		framebuffer@<物理地址> {
+    			compatible = "simple-framebuffer";
+    			reg = <0x0 <物理地址> 0x0 <大小>>;   /* 根节点 cells=<2 2> */
+    			width = <1920>;
+    			height = <1080>;
+    			stride = <7680>;
+    			format = "a8r8g8b8";
+    		};
+    	};
+    };
+
+注意：本板 DTS 根节点 `#address-cells=<2> / #size-cells=<2>`，
+`reg` 必须写 4 个 cell（见温度传感器那次踩坑）。
+
+## 需要的内核配置
+
+当前内核（`.config`）状态：
+
+    # CONFIG_DRM_SIMPLEDRM is not set        ← 需要开
+    # CONFIG_DRM_FBDEV_EMULATION is not set  ← 需要开（才有 /dev/fb0）
+    CONFIG_DRM=y                             ← 已开
+    CONFIG_CMA=y (64MB)                      ← 已开，足够
+
+驱动源码在 `drivers/gpu/drm/sysfb/simpledrm.c`（7.4 把 simpledrm 从
+`drm/tiny/` 搬到了 `drm/sysfb/`）。Kconfig 项 `DRM_SIMPLEDRM`，
+依赖 DRM + MMU，会自动 select `DRM_SYSFB_HELPER` / `DRM_GEM_SHMEM_HELPER`
+/ `DRM_KMS_HELPER` / `APERTURE_HELPERS` 等，都已经满足。
+
+## 五个未知参数（必须实测）
+
+| 参数                      | 从哪来                         | 能否静态得到                  |
+| ------------------------- | ------------------------------ | ----------------------------- |
+| 帧缓冲物理地址            | VDP `G0_ADDR` 寄存器           | ❌ 只能从 U-Boot 读           |
+| stride                    | VDP `G0_STRIDE` 寄存器         | ❌ 只能从 U-Boot 读           |
+| width / height            | VDP 显示窗口 / HDMI 时序寄存器 | ⚠️ 可从 logo.img 猜，但不可靠 |
+| format                    | VDP GFX 数据格式寄存器         | ⚠️ 可从厂商 hifb 猜，不可靠   |
+| bootloader VDP 是否仍存活 | 实测（改完看画面是否变化）     | ❌                            |
+
+### 已经静态找到的寄存器偏移
+
+从厂商 4.4 源码 `msp/drv/vo/vdp_v4_0/hal/98mv200/inc/vdp_reg.h`：
+
+| 寄存器      | 偏移（相对 VDP 基址） | 绝对地址     |
+| ----------- | --------------------- | ------------ |
+| `G0_ADDR`   | `0x7010`              | `0xf8cc7010` |
+| `G0_STRIDE` | `0x701c`              | `0xf8cc701c` |
+
+VDP 基址 `0xf8cc0000` 来自 `vdp_fpga_define.h` 的 `DISP_BASE_ADDRESS`。
+厂商函数 `VDP_GFX_SetLayerAddr()` 就是往这两个寄存器写帧缓冲地址和 stride：
+
+    G0_ADDR.u32 = u32LAddr;
+    VDP_RegWrite(&pVdpReg->G0_ADDR.u32, G0_ADDR.u32);
+    G0_STRIDE.bits.surface_stride = u32Stride;
+    VDP_RegWrite(&pVdpReg->G0_STRIDE.u32, G0_STRIDE.u32);
+
+### 为什么必须走 U-Boot
+
+运行中的 Linux 读不了这些寄存器：
+
+    $ dd if=/dev/mem bs=4 count=1 skip=$((0xf8cc7010/4))
+    dd: error reading '/dev/mem': Bad address
+
+这与仓库早先的结论一致（`/dev/mem` 读不了 MMIO）。厂商 busybox 的 dd
+还是 32 位偏移，4GB 以上地址会溢出；就算用正确工具，MMIO 也读不到。
+所以只能在 U-Boot 阶段用 `md.l` 读。
+
+## 需要的 U-Boot 命令
+
+断电时连发 Ctrl+C 抢 `fastboot#` 提示符，然后：
+
+    fastboot# md.l 0xf8cc7010 1     ← G0_ADDR，帧缓冲物理地址
+    fastboot# md.l 0xf8cc701c 1     ← G0_STRIDE，行跨度
+    fastboot# md.l 0xf8cc0000 8     ← VDP 窗口头，看有没有格式/使能信息
+
+如果有余力，还可以读显示时序寄存器来确认 width/height（需要从
+`vdp_reg.h` 里找对应偏移，如 `VOCTRL` 已知在 `0xf8cc0000` 附近，
+vendor fastboot 读出 `0x8380000b`）。
+
+已知参考值（仓库记录）：`VOCTRL = 0x8380000b`（vendor fastboot 与
+修复 CRG54 bit30 后的主线一致）。
+
+## 分辨率和格式的合理猜测（仅作验证起点，需实测确认）
+
+- 这块板是 4GB eMMC 的 IPTV 盒子，HDMI 输出通常是 **1920x1080** 或
+  **1280x720**。
+- 格式：HiSilicon VDP 图形层常用 **ARGB8888**，与 simplefb 的
+  `"a8r8g8b8"` 或 `"x8r8g8b8"` 对应。
+- `stride` 若 1920 宽 × 4 字节/像素 = 7680 字节；1280 宽 = 5120 字节。
+  从 `G0_STRIDE` 读回的值可以反推真实宽度。
+
+但**全部是猜测**，必须以寄存器读回值为准。
+
+## 风险与限制
+
+1. **bootloader VDP 可能被内核启动过程复位**：
+   bootargs 带 `clk_ignore_unused`，理论上保留了时钟，但没有任何代码
+   明确保证 VDP 扫描循环存活。如果内核早期把 VDP 复位了，画面会丢，
+   且我们无法恢复（写不进寄存器）。
+2. **内存重叠**：帧缓冲所在内存是 bootloader 预留的，Linux 可能把它
+   当普通内存使用（覆盖画面）。需要在 DTS 里用 `reserved-memory`
+   或确保 CMA 不覆盖该区域。
+3. **像素格式猜错**：会显示错色/花屏，但如果地址对，至少能看到变化。
+4. **simplefb 与 lima 无直接关系**：simplefb 提供的是 `/dev/fb0`，
+   lima 提供的是 `/dev/dri/renderD128`。要"GPU 渲染上屏"需要应用把
+   renderD 的渲染结果 memcpy 到 fb0（离屏渲染 → framebuffer）。
+   仅开 simplefb 只能让 boot logo / fbcon 文字上屏。
+
+## 实施步骤（未来执行，本次不做）
+
+1. 接好 USB-TTL（CH340 已在 `/dev/ttyUSB0`，但当前收不到数据，
+   需排查 TX/RX 交叉与共地），用 Ctrl+C 抢 U-Boot 提示符。
+2. 读 `G0_ADDR` / `G0_STRIDE` / VDP 窗口头，记录物理地址、stride、
+   尽可能推出分辨率与格式。
+3. 在板级 DTS 的 `chosen` 下加 `framebuffer@<addr>` 节点，
+   用 `reserved-memory` 保护该区域。
+4. 打开 `CONFIG_DRM_SIMPLEDRM=y` + `CONFIG_DRM_FBDEV_EMULATION=y`。
+5. 重编镜像，但**先在备用环境验证**（或保留回滚镜像），
+   刷入后看 `/dev/fb0` 是否出现、HDMI 画面是否变化。
+6. 若成功：可进一步跑 fbcon（控制台上屏）或把 lima 渲染结果刷到 fb0。
+
+## 当前结论
+
+**可行，但卡在串口。** 静态研究已把寄存器偏移、内核配置、DTS 绑定、
+风险点全部厘清，剩下的五个未知参数中三个必须靠 U-Boot 串口 `md.l` 读。
+在串口打通之前，不宜猜参数盲改——猜错地址可能踩坏内存，猜错格式会
+花屏，而且都无法验证。
+
+## 相关文件
+
+| 用途                | 路径                                                                                                             |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| simplefb 绑定文档   | `mainline-work/kernel-tree/Documentation/devicetree/bindings/display/simple-framebuffer.yaml`                    |
+| simpledrm 驱动      | `mainline-work/kernel-tree/drivers/gpu/drm/sysfb/simpledrm.c`                                                    |
+| VDP 寄存器定义      | `ec6109u/histb-sdk/source/msp/drv/vo/vdp_v4_0/hal/98mv200/inc/vdp_reg.h`（`G0_ADDR` 0x7010, `G0_STRIDE` 0x701c） |
+| 厂商 GFX 设置函数   | `.../vdp_v4_0/hal/98mv200/vdp_hal_gfx.c:VDP_GFX_SetLayerAddr()`                                                  |
+| VDP 基址            | `.../vdp_fpga_define.h`：`DISP_BASE_ADDRESS 0xf8cc0000`                                                          |
+| U-Boot 读寄存器脚本 | `/home/guigui/uboot_md.py`（当前缺 `md.l 0xf8cc7010` 等命令，需扩展）                                            |
