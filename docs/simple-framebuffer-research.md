@@ -68,6 +68,80 @@ VDP 显示控制器在本内核下**寄存器写入被硬件丢弃**（见 mainl
 依赖 DRM + MMU，会自动 select `DRM_SYSFB_HELPER` / `DRM_GEM_SHMEM_HELPER`
 / `DRM_KMS_HELPER` / `APERTURE_HELPERS` 等，都已经满足。
 
+## 实测结果（U-Boot `md.l`，2026-12-03）
+
+串口打通后从 `fastboot#` 读到了全部所需值，**五个未知参数已全部确定**：
+
+| 参数           | 值               | 依据                                           |
+| -------------- | ---------------- | ---------------------------------------------- |
+| 帧缓冲物理地址 | **`0x3f69d000`** | `md.l 0xf8cc7010` → `G0_ADDR`                  |
+| stride         | **7680 字节/行** | `md.l 0xf8cc701c` → 480，单位 16 字节          |
+| 分辨率         | **1920 x 1080**  | stride 反推 + 保留区大小交叉验证               |
+| 像素格式       | **ARGB8888**     | `G0_CTRL ifmt = 0x68 = VDP_GFX_IFMT_ARGB_8888` |
+| GFX 层状态     | **已启用**       | `surface_en=1`, `mute_en=0`                    |
+
+原始读数：
+
+    fastboot# md.l 0xf8cc7010 1
+    f8cc7010: 3f69d000                          <- 帧缓冲地址
+
+    fastboot# md.l 0xf8cc701c 1
+    f8cc701c: 000001e0                          <- stride = 480 (x16 = 7680)
+
+    fastboot# md.l 0xf8cc7000 16
+    f8cc7000: cc008368                          <- G0_CTRL, surface_en=1, ifmt=0x68
+    f8cc7010: 3f69d000                          <- G0_ADDR
+    f8cc701c: 000001e0                          <- G0_STRIDE
+
+    fastboot# md.l 0xf8cc0000 8
+    f8cc0000: 8380000b 03000177                  <- VOCTRL，与仓库记录一致
+
+### 数学自洽性验证（三重交叉）
+
+1. **stride 单位**：寄存器值 480。若按字节解释只有 120 像素宽，不合理；
+   按 16 字节解释 `480 × 16 = 7680` 字节/行，正好等于 `1920 × 4`（ARGB8888）。
+
+2. **保留区大小**：bootloader 启动日志列出的保留块里有一项
+   `0x3F69D000  0x7EA000`，与 `G0_ADDR` 读到的地址**完全一致**。
+   而 `0x7EA000 = 8298496` 字节，`1920×4×1080 = 8294400` 字节，
+   余量 4096 字节（一页）。
+
+3. **格式**：`G0_CTRL.ifmt = 0x68`，厂商枚举
+   `vdp_ip_define.h:707` 明确写着 `VDP_GFX_IFMT_ARGB_8888 = 0x68`。
+
+三条独立证据互相吻合，可以确信参数正确。
+
+### 内存布局
+
+    帧缓冲起始 : 0x3f69d000
+    帧缓冲结束 : 0x3fe86000   (0x3f69d000 + 0x7e9000)
+    保留块结束 : 0x3fe87000   (0x3f69d000 + 0x7ea000)
+    余量       : 0x1000 (4 KiB)
+
+帧缓冲完全落在 bootloader 保留块内，不会与内核内存冲突。
+
+### 顺带读到的其他寄存器
+
+    vdd-gpu 0xf8a23020 = 0x008900dd    <- 需 PWM 调压器定义才能解码成电压
+    CRG 0xd4           = 0x00000010    <- GPU 时钟 bit4 置位
+    CRG 0x70           = 0x00000002    <- CRG30
+    VDH 0xf8c30000     = 全 0          <- 确认 VDEC 硬件不响应（与第 14 节一致）
+
+### 由此得出的 DTS 节点（待实施）
+
+    chosen {
+        framebuffer@3f69d000 {
+            compatible = "simple-framebuffer";
+            reg = <0x0 0x3f69d000 0x0 0x7e9000>;
+            width = <1920>;
+            height = <1080>;
+            stride = <7680>;
+            format = "a8r8g8b8";
+        };
+    };
+
+`reg` 写 4 个 cell 是因为根节点 `#address-cells=<2> / #size-cells=<2>`。
+
 ## 五个未知参数（必须实测）
 
 | 参数                      | 从哪来                         | 能否静态得到                  |
