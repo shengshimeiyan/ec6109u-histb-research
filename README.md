@@ -82,21 +82,22 @@ hcrc = zlib.crc32(h) & 0xffffffff
 
 **已可用**（详见 [`docs/mainline-bringup-log.md`](docs/mainline-bringup-log.md)）：
 
-| 能力              | 状态                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------- |
-| 启动              | ✅ 内核 3.4s + 用户态 3.5s，systemd 正常                                                                      |
-| 有线网络          | ✅ `hisi-femac` + 内置 PHY                                                                                    |
-| eMMC / TF 卡      | ✅ rootfs 挂在 eMMC，TF 卡可读写                                                                              |
-| USB 三控制器      | ✅ xHCI / EHCI / OHCI 同时工作，两物理口互不影响                                                              |
-| USB U 盘识别      | ✅ 两物理口插拔 12/12 全成功、零 `-71`，枚举 1.24s（见日志第 16 节）                                          |
-| USB2 热插拔       | ✅ 根因已定位（PHY 参数 + HST_PHY 时钟），不再依赖 udev 规避                                                  |
-| 无线（mt7601u）   | ✅ 含小米 `2717:4106` 这类非标准 VID                                                                          |
-| 无线（RTL8710BU） | ✅ TP-LINK 零 CD 模式 + 缺失固件均已处理                                                                      |
-| 蓝牙（CSR）       | ✅ 可被发现/配对/绑定，附常驻配对代理                                                                         |
-| 3D GPU            | ✅ lima / Mali-450，`/dev/dri/renderD128`，GLES2 渲染实测通过（见日志第 17 节）                               |
-| 温度传感器        | ✅ `/sys/class/thermal/thermal_zone0/temp`，空闲 68°C / 满载 99°C（见日志第 18 节）                           |
-| **HDMI 显示输出** | ✅ **`/dev/fb0` 可用，1920x1080 ARGB8888，整屏写红/绿/蓝均正确上屏**（见 usb-fix 与 simple-framebuffer 文档） |
-| 启动时间          | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog）                                                                  |
+| 能力                | 状态                                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------------------- |
+| 启动                | ✅ 内核 3.4s + 用户态 3.5s，systemd 正常                                                                      |
+| 有线网络            | ✅ `hisi-femac` + 内置 PHY                                                                                    |
+| eMMC / TF 卡        | ✅ rootfs 挂在 eMMC，TF 卡可读写                                                                              |
+| USB 三控制器        | ✅ xHCI / EHCI / OHCI 同时工作，两物理口互不影响                                                              |
+| USB U 盘识别        | ✅ 两物理口插拔 12/12 全成功、零 `-71`，枚举 1.24s（见日志第 16 节）                                          |
+| USB2 热插拔         | ✅ 根因已定位（PHY 参数 + HST_PHY 时钟），不再依赖 udev 规避                                                  |
+| 无线（mt7601u）     | ✅ 含小米 `2717:4106` 这类非标准 VID                                                                          |
+| 无线（RTL8710BU）   | ✅ TP-LINK 零 CD 模式 + 缺失固件均已处理                                                                      |
+| 蓝牙（CSR）         | ✅ 可被发现/配对/绑定，附常驻配对代理                                                                         |
+| 3D GPU              | ✅ lima / Mali-450，`/dev/dri/renderD128`，GLES2 渲染实测通过（见日志第 17 节）                               |
+| 温度传感器          | ✅ `/sys/class/thermal/thermal_zone0/temp`，空闲 68°C / 满载 99°C（见日志第 18 节）                           |
+| **HDMI 显示输出**   | ✅ **`/dev/fb0` 可用，1920x1080 ARGB8888，整屏写红/绿/蓝均正确上屏**（见 usb-fix 与 simple-framebuffer 文档） |
+| **HDMI 文字控制台** | ✅ fbcon 240x67，HDMI 显示发行版横幅与 `histb-nas login:` 提示符（bootargs 加 `console=tty0`）                |
+| 启动时间            | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog）                                                                  |
 
 **已知不可用**（有完整排查记录，非配置问题）：
 

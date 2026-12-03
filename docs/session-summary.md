@@ -9,6 +9,7 @@
     系统       Debian 11.11 bullseye
     eMMC       50MHz SDR high-speed（稳定）
     fb0        /dev/fb0 → simpledrmdrmfb，1920x1080 ARGB8888
+    fbcon      240x67 字符控制台，HDMI 上显示发行版横幅与 login 提示符
     GPU        /dev/dri/renderD128 (lima / Mali-450)
     温度       /sys/class/thermal/thermal_zone0/temp（空闲 ~68°C，满载 ~99°C）
     失败服务   0
@@ -75,6 +76,30 @@ bootloader 已设为扫描源的那块内存写像素，硬件会自己读走显
 | 3 | **`CONFIG_FB_DEVICE` 没开**，fb 字符设备（主设备号 29）未注册         | `CONFIG_FB_DEVICE=y`                       |
 
 **验证**：整屏写红 → 红；写绿 → 绿；写蓝 → 蓝。肉眼确认三次。
+
+**追加：fbcon 控制台上屏**
+
+内核的 `CONFIG_FRAMEBUFFER_CONSOLE=y` 与 `CONFIG_VT_CONSOLE=y` 本来就开着，
+只需在 bootargs 里多给一个 console：
+
+    console=ttyAMA0,115200   # 串口，保留调试能力
+    console=tty0             # 帧缓冲控制台，文字画到 HDMI
+
+两个 console 同时生效，互不影响。启动日志确认：
+
+    printk: legacy console [tty0] enabled
+    Console: switching to colour frame buffer device 240x67
+
+`240x67` 正是 1920x1080 配 8x16 字体的字符网格（1920/8=240，1080/16≈67），
+`stty -F /dev/tty0 size` 读出 `67 240` 与之吻合。
+
+HDMI 上实际显示：
+
+    Debian GNU/Linux 11 histb-nas tty1
+    histb-nas login: <往 /dev/tty0 写入的文字>
+
+即发行版横幅、tty1 的 getty 登录提示符、以及通过 `/dev/tty0` 写入的内容
+都能正常渲染。至此 HDMI 不只是"能刷颜色"，而是可用的文字控制台。
 
 ## 三、试过但放弃的
 
@@ -143,7 +168,6 @@ U-Boot 里 `md.l 0xf8c30000` 读出**全 0**，确认 VDH 硬件块不响应
 
 ## 七、后续可做
 
-- **fbcon 上屏**：把控制台文字显示到 HDMI
 - **GPU → fb0**：lima 渲染到离屏缓冲再 memcpy 到 fb0，实现 GPU 加速图形输出
 - **vdd-gpu 解码**：解出 `0x008900dd` 的实际电压，为 GPU 提频铺路
 - **DDR52 根治**：方向转为 SAP DLL 配置（CRG 0x39c）与驱动强度，而非相位

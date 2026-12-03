@@ -33,7 +33,14 @@
 	 */
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "model=mv200 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000,115200n8 root=/dev/mmcblk0p9 rootfstype=ext4 rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off netconsole=6666@192.168.1.6/eth0,6666@192.168.1.10/44:85:00:87:6f:ae ignore_loglevel";
+		/*
+		 * console 同时给串口和 framebuffer：
+		 *   console=ttyAMA0,115200  串口（U-Boot 阶段与早期内核）
+		 *   console=tty0            帧缓冲控制台，fbcon 把内核消息和
+		 *                           getty 文字画到 /dev/fb0 上（HDMI 可见）
+		 * 两个 console= 会同时生效，内核消息两边都输出。
+		 */
+		bootargs = "model=mv200 console=ttyAMA0,115200 console=tty0 earlycon=pl011,0xf8b00000,115200n8 root=/dev/mmcblk0p9 rootfstype=ext4 rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off netconsole=6666@192.168.1.6/eth0,6666@192.168.1.10/44:85:00:87:6f:ae ignore_loglevel";
 
 		/*
 		 * simple-framebuffer：接 bootloader 已经建好的 VDP 扫描输出。
