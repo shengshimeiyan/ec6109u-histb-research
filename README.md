@@ -82,35 +82,39 @@ hcrc = zlib.crc32(h) & 0xffffffff
 
 **已可用**（详见 [`docs/mainline-bringup-log.md`](docs/mainline-bringup-log.md)）：
 
-| 能力              | 状态                                                                                |
-| ----------------- | ----------------------------------------------------------------------------------- |
-| 启动              | ✅ 内核 3.4s + 用户态 3.5s，systemd 正常                                            |
-| 有线网络          | ✅ `hisi-femac` + 内置 PHY                                                          |
-| eMMC / TF 卡      | ✅ rootfs 挂在 eMMC，TF 卡可读写                                                    |
-| USB 三控制器      | ✅ xHCI / EHCI / OHCI 同时工作，两物理口互不影响                                    |
-| USB U 盘识别      | ✅ 两物理口插拔 12/12 全成功、零 `-71`，枚举 1.24s（见日志第 16 节）                |
-| USB2 热插拔       | ✅ 根因已定位（PHY 参数 + HST_PHY 时钟），不再依赖 udev 规避                        |
-| 无线（mt7601u）   | ✅ 含小米 `2717:4106` 这类非标准 VID                                                |
-| 无线（RTL8710BU） | ✅ TP-LINK 零 CD 模式 + 缺失固件均已处理                                            |
-| 蓝牙（CSR）       | ✅ 可被发现/配对/绑定，附常驻配对代理                                               |
-| 3D GPU            | ✅ lima / Mali-450，`/dev/dri/renderD128`，GLES2 渲染实测通过（见日志第 17 节）     |
-| 温度传感器        | ✅ `/sys/class/thermal/thermal_zone0/temp`，空闲 68°C / 满载 99°C（见日志第 18 节） |
-| 启动时间          | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog）                                        |
+| 能力              | 状态                                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------------------- |
+| 启动              | ✅ 内核 3.4s + 用户态 3.5s，systemd 正常                                                                      |
+| 有线网络          | ✅ `hisi-femac` + 内置 PHY                                                                                    |
+| eMMC / TF 卡      | ✅ rootfs 挂在 eMMC，TF 卡可读写                                                                              |
+| USB 三控制器      | ✅ xHCI / EHCI / OHCI 同时工作，两物理口互不影响                                                              |
+| USB U 盘识别      | ✅ 两物理口插拔 12/12 全成功、零 `-71`，枚举 1.24s（见日志第 16 节）                                          |
+| USB2 热插拔       | ✅ 根因已定位（PHY 参数 + HST_PHY 时钟），不再依赖 udev 规避                                                  |
+| 无线（mt7601u）   | ✅ 含小米 `2717:4106` 这类非标准 VID                                                                          |
+| 无线（RTL8710BU） | ✅ TP-LINK 零 CD 模式 + 缺失固件均已处理                                                                      |
+| 蓝牙（CSR）       | ✅ 可被发现/配对/绑定，附常驻配对代理                                                                         |
+| 3D GPU            | ✅ lima / Mali-450，`/dev/dri/renderD128`，GLES2 渲染实测通过（见日志第 17 节）                               |
+| 温度传感器        | ✅ `/sys/class/thermal/thermal_zone0/temp`，空闲 68°C / 满载 99°C（见日志第 18 节）                           |
+| **HDMI 显示输出** | ✅ **`/dev/fb0` 可用，1920x1080 ARGB8888，整屏写红/绿/蓝均正确上屏**（见 usb-fix 与 simple-framebuffer 文档） |
+| 启动时间          | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog）                                                                  |
 
 **已知不可用**（有完整排查记录，非配置问题）：
 
-| 项目          | 结论                                                                                                                                                                                                |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| HDMI 显示输出 | VDP 寄存器窗口对本内核只读不写。已定位并修复 `CRG54 bit30`（置起会把 VDP 按在复位里），修复后读数与 vendor fastboot 完全一致（`VOCTRL=0x8380000b`），但写入仍被丢弃，画面只能沿用 bootloader 遗留帧 |
-| 硬件视频解码  | 驱动可加载（V4L2 stateless、支持 H.264/HEVC/MPEG-2/4），已修正树里错误的 CRG30 注释（实际有 `vdh_cken` + 三个 `srst_req`），但 VDH 块寄存器始终读 0，疑为 TrustZone 安全态门控                      |
-| GPU 上屏      | lima 提供渲染节点（`renderD`）但无显示输出：VDP 显示控制器写入被硬件丢弃，需另走 `simple-framebuffer` 通路；固定 200MHz（未配 GPU OPP）                                                             |
+| 项目         | 结论                                                                                                                                                                                                                   |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 视频硬解码   | 驱动可加载（V4L2 stateless、支持 H.264/HEVC/MPEG-2/4），已修正树里错误的 CRG30 注释（实际有 `vdh_cken` + 三个 `srst_req`），但 VDH 块寄存器始终读 0（U-Boot 里 `md.l 0xf8c30000` 也全为 0），疑为 TrustZone 安全态门控 |
+| GPU 频率     | lima 固定跑 200MHz（无 GPU OPP 表）。提到 600MHz 需 vdd-gpu 调压，主线无该驱动；U-Boot 读到 `0xf8a23020 = 0x008900dd` 尚待解码                                                                                         |
+| KMS 显示特性 | HDMI 走 simple-framebuffer（帧缓冲级），非完整 KMS 驱动：不能改分辨率、无 page flip、无热插拔检测、无硬件光标                                                                                                          |
 
 配套文件：
 
 - `files/config-7.4.0-rc4-final` —— 可复现的完整内核配置（USB 修复版）
 - `files/config-7.4.0-rc4-lima` —— 开启 lima 后的内核配置（GPU 实测版）
-- `files/config-7.4.0-rc4-thermal` —— 开启 lima + 温度传感器的内核配置（当前运行版）
+- `files/config-7.4.0-rc4-thermal` —— 开启 lima + 温度传感器的内核配置
+- `files/config-7.4.0-rc4-fb0` —— **当前运行版**：lima + 温度 + simple-framebuffer（`/dev/fb0`）
 - `tools/lima-test.c` —— GPU 无窗口 EGL 渲染验证程序（`gcc -o lima-test lima-test.c -lEGL -lGLESv2`）
+- `tools/uboot_md.py` —— 通过串口抢 U-Boot 提示符读 VDP/vdd-gpu 寄存器
+- `docs/simple-framebuffer-research.md` —— **HDMI 输出完整实施记录**（参数来源与三个坑）
 - `files/ec6109u-mainline.dts` —— 板级 DTS
 - `files/kernel-mainline-7.4.0-rc4.bin` —— 可直接写入 p6 的内核镜像（22.6MB，md5 `1fd073ed0e029ed3b20e62ead80adb14`）
 - `patches/` —— 相对上游的实质修改（VDP bit30 / VDEC CRG30 / USB2 PHY 参数 / femac 日志与死循环）
