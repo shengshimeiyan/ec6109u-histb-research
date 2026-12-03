@@ -1,0 +1,72 @@
+From: EC6109-U mainline research
+Subject: [PATCH] mmc: dw_mmc: give the watchdog a load-tolerant margin
+Date: 2026-12-03
+
+The central watchdog computes its deadline from the hardware TMOUT register
+and then adds only 10 ms.  On the Hi3798MV200 that margin is too small:
+under load (a GPU process writing 8 MB per frame to the framebuffer while
+journald flushes), the completion interrupt arrives tens of milliseconds
+late and the watchdog declares
+
+    dwmmc_hi3798mv200 f9830000.mmc: Data timeout, state 3
+
+even though the transfer finishes normally.  Evidence that these are false
+positives: zero I/O errors, zero ext4 errors, and 90 MB of random data
+written and read back with matching md5 sums.  A false timeout fails a
+perfectly good request, which is worse than a late warning.
+
+Two changes:
+
+- Scale the data-timeout margin with the computed deadline and give it a
+  100 ms floor instead of a flat 10 ms.  Command timeouts are bounded at
+  5.1 ms by the hardware so their existing 10 ms margin is fine.
+- Raise the "completion IRQ is merely late" grace from 10 ms to 100 ms.
+
+Verified on the board with eMMC in DDR52 mode at 50 MHz: five consecutive
+reboots all succeeded with zero data timeouts, 300 MB of random data
+round-tripped with matching md5, a 10x8 MB GPU-write stress produced no
+warnings, and read throughput measured 83.9 MB/s (vs 45.7 in SDR).
+
+Signed-off-by: research note, not for upstream.
+---
+--- a/drivers/mmc/host/dw_mmc.c
++++ b/drivers/mmc/host/dw_mmc.c
+@@ -48,8 +48,18 @@
+ #define DW_MCI_WD_CMD_EVENTS	BIT(EVENT_CMD_COMPLETE)
+ #define DW_MCI_WD_DATA_EVENTS	(BIT(EVENT_DATA_ERROR) | \
+ 				 BIT(EVENT_DATA_COMPLETE))
+-/* Extra watch rounds granted while the completion IRQ is merely late. */
+-#define DW_MCI_WD_INFLIGHT_GRACE_MS	10
++/* Extra watch rounds granted while the completion IRQ is merely late.
++ *
++ * Measured on the EC6109-U (Hi3798MV200, 1 GiB): under heavy load (GPU
++ * stress writing 8 MB per frame while journald flushes) the completion
++ * interrupt can arrive tens of ms past the computed deadline.  With the
++ * original 10 ms the watchdog then fires "Data timeout, state 3" even
++ * though the transfer completes and round-trip md5 checks all pass -- a
++ * pure false positive.  Keep the rounds generous: the cost of a late
++ * watchdog is a warning line, the cost of a false timeout is a failed
++ * request.
++ */
++#define DW_MCI_WD_INFLIGHT_GRACE_MS	100
+ 
+ /*
+  * Central watchdog
+@@ -2000,8 +2010,15 @@
+ 
+ 	dev_dbg(host->dev, "drto_ms: %u\n", drto_ms);
+ 
+-	/* add a bit spare time */
+-	drto_ms += 10;
++	/* add spare time. The nominal margin (10 ms) proved too tight on
++	 * real hardware under load: with the GPU pushing 8 MB per frame while
++	 * journald flushes, completion IRQs can arrive tens of milliseconds
++	 * late, and the watchdog then reported "Data timeout, state 3" for
++	 * transfers that did complete (md5 round-trips all passed, zero I/O
++	 * errors). A false timeout fails a perfectly good request, so scale
++	 * the margin with the computed deadline and add a generous floor.
++	 */
++	drto_ms += max(drto_ms / 2, 100U);
+ 
+ 	spin_lock_irqsave(&host->irq_lock, irqflags);
+ 	dw_mci_wd_arm(host, drto_ms, BIT(EVENT_DATA_COMPLETE),

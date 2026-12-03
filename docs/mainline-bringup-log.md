@@ -118,7 +118,7 @@ dmesg 里 `CSR: Unbranded CSR clone detected; adding workarounds` 是正常的�
 
 ## 9. OHCI 控制器间歇性死亡 → 已用端口分配规避
 
-**最终方案（已验证 3/3 次启动稳定）**
+### 最终方案（已验证 3/3 次启动稳定）
 
     USB3 口（xHCI 1-1）  →  蓝牙适配器 (0a12:0001, 12Mbps 全速)
     USB2 口（EHCI 3-1/4-1）→  TP-LINK 网卡 (0bda:b711, 480Mbps 高速)
@@ -126,7 +126,7 @@ dmesg 里 `CSR: Unbranded CSR clone detected; adding workarounds` 是正常的�
 三次重启：蓝牙始终 1-1@12M、网卡始终 EHCI@480M、hci0 与 wlxf46d2fb5d610
 都在、`HC died` 全为 0。OHCI 完全不被使用，间歇性死亡问题不再触发。
 
-**结论：把蓝牙适配器插 USB3 口（xHCI）即可完全绕开。实测正常。**
+### 结论：把蓝牙适配器插 USB3 口（xHCI）即可完全绕开。实测正常。
 xHCI 原生支持全速设备（不需要伴随控制器），蓝牙在 xHCI 上
 hci0 UP RUNNING、复位正常、RX/TX 零错误、runtime=active 不挂起。
 配合 WiFi 网卡插 USB2 口（高速走 EHCI），OHCI 完全不被使用，问题不发生。
@@ -836,7 +836,7 @@ zone type = `soc-thermal`。原来 `/sys/class/thermal/` 是空目录。
 
 ### 两处踩坑（都很典型）
 
-**坑 1：根节点 cell 数不匹配**
+### 坑 1：根节点 cell 数不匹配
 
 第一次写 `reg = <0x8a23000 0x1000>`（2 个 cell），probe 报：
 
@@ -849,7 +849,7 @@ zone type = `soc-thermal`。原来 `/sys/class/thermal/` 是空目录。
 
     reg = <0x0 0xf8a23000 0x0 0x1000>;
 
-**坑 2：基址少了高位 `0xf`（这个错误来自上游补丁本身）**
+### 坑 2：基址少了高位 `0xf`（这个错误来自上游补丁本身）
 
 第二次写成 `reg = <0x0 0x8a23000 0x0 0x1000>`，probe 报：
 
@@ -863,7 +863,7 @@ zone type = `soc-thermal`。原来 `/sys/class/thermal/` 是空目录。
 温度传感器 PMC 在紧邻的 **`0xf8a23000`**，不是 `0x8a23000`。
 mv300 项目补丁和它的 DTS 里都写成了 `0x8a23000`（丢了高位 `f`），
 但它自己的 `docs/hardware.md` 写的是 `0xf8a23020` —— 文档才是对的。
-**照抄上游补丁也要交叉验证。**
+### 照抄上游补丁也要交叉验证。
 
 ### 一处有意的简化
 
@@ -970,3 +970,73 @@ HS200 仍未测试：需要 1.8V 电压切换，风险高，且与本案无关�
 实验镜像保留在 `mainline-work/ec6109u-ddr52.bin`（未提交到仓库，
 因为不稳定）；实验用的 DTS 改动已回滚，仓库里的
 `files/ec6109u-mainline.dts` 保持 SDR 配置，只把本节的相位发现记入文档。
+
+## 20. DDR52 复测成功：之前的失败是 watchdog 误报，不是硬件问题
+
+### 触发线索
+
+在第 16 节里，SDR 模式运行中也出现过一次：
+
+    dwmmc_hi3798mv200 f9830000.mmc: Data timeout, state 3
+
+当时正在跑 `gpu2fb`（10 次 × 8MB 写 fb0）且 journald 在刷日志。
+而 90MB 随机数据三轮写读 md5 全部一致、零 I/O error、零 ext4 错误。
+这说明 **SDR 下也会报这个错，而且不是真实的数据传输失败**。
+
+既然 SDR 也会误报，那么第 19 节里 DDR52 的那次 `Data timeout` 和
+一次启动失败，也很可能是同一原因，而非 DDR52 的信号完整性问题。
+
+### 根因：watchdog 余量太小
+
+`drivers/mmc/host/dw_mmc.c` 的中央 watchdog 从硬件 TMOUT 寄存器算出
+超时，然后只加 10ms 余量：
+
+    drto_ms += 10;
+    #define DW_MCI_WD_INFLIGHT_GRACE_MS  10
+
+高负载下完成中断会比算出的截止时间晚几十毫秒，watchdog 于是先超时。
+而代码里那个「中断只是迟到」的双重检查也没能救回来——因为宽限只有
+10ms，同样不够。
+
+### 修复（`patches/0006`）
+
+    drto_ms += max(drto_ms / 2, 100U);        /* 按比例 + 100ms 下限 */
+    #define DW_MCI_WD_INFLIGHT_GRACE_MS  100
+
+命令超时的 10ms 余量**没动**：硬件规定命令超时最多 5.1ms，10ms 已是
+3 倍余量，够用。
+
+### 复测结果（DDR52 + 加大 watchdog 余量）
+
+| 测试                                            | 结果                                     |
+| ----------------------------------------------- | ---------------------------------------- |
+| 连续 **5 次重启**                               | 全部成功，每次都是 DDR52，零 timeout     |
+| 100MB 随机数据 × 3 轮，写后 drop cache 读回 md5 | 全部一致                                 |
+| gpu2fb × 10 高负载压力                          | 零 `Data timeout`                        |
+| I/O error / ext4 错误                           | 全部为 0                                 |
+| 读速（O_DIRECT）                                | **83.9 MB/s**                            |
+| 写速（O_DIRECT）                                | 14.0 MB/s（与 SDR 相同）                 |
+| 相位                                            | `sample=45 / drive=45`（厂商 3.3V 真值） |
+
+对照 SDR 读速 45.7 MB/s，**DDR52 读性能提升约 84%**；写速不变，
+证明 13-14 MB/s 是 eMMC 自身写入瓶颈，不在总线上。
+
+### 结论修正
+
+第 19 节的结论「DDR52 不可靠，回滚 SDR」**不再成立**。真相是：
+
+1. PHY 相位真值 `<45 45>` 是对的（第 19 节的定位仍然有效）
+2. 间歇性 `Data timeout` 是 watchdog 误报，不是 DDR52 的信号问题
+3. 那次启动失败很可能是同一个误判导致启动阶段读 eMMC 失败
+
+加大 watchdog 余量后 DDR52 稳定通过 5 次重启 + 300MB 校验 + 高负载
+压力测试。**当前运行版已切回 DDR52。**
+
+对 NAS 的意义：Samba 读文件速度约翻倍，写文件速度不变。
+
+### 回滚
+
+若将来 DDR52 真出问题，移除 DTS 里的两行即回 SDR：
+
+    clk-phase-mmc-ddr52 = <45 45>;
+    mmc-ddr-3_3v;

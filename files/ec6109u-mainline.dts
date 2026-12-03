@@ -178,20 +178,24 @@
 	bus-width = <8>;
 	cap-mmc-highspeed;
 	/*
-	 * 只用 52MHz 高速 SDR 模式。
+	 * DDR52 复测：相位用厂商 3.3V 分支真值 <45 45>（采样/驱动）。
 	 *
-	 * 曾经试过 DDR52：相位取厂商 3.3V 分支的真值
-	 * （clk-phase-mmc-ddr52 = <45 45> + mmc-ddr-3_3v），确实能启用，
-	 * 读速从 45.7 MB/s 提升到 83 MB/s（+82%），但会出现间歇性的
-	 * "Data timeout, state 3"，且同镜像有一次启动失败。
-	 * 写速两边都是 13 MB/s（eMMC 自身写入瓶颈，与总线无关），
-	 * 所以 DDR52 的收益只有读带宽，代价是可靠性。
+	 * 上一轮实验里 DDR52 出现过 "Data timeout, state 3" 和一次启动失败，
+	 * 但后来发现 SDR 在高负载（gpu2fb 写 8MB/帧 + journald）下也会报
+	 * 同样的错，而 90MB 三轮 md5 校验全过、零 I/O error —— 属于
+	 * watchdog 误报。本轮已把 watchdog 余量从固定 10ms 改为
+	 * max(drto_ms/2, 100ms)、中断宽限 10ms→100ms，以消除误报。
 	 *
-	 * 对 NAS 而言数据可靠性优先，故回到 SDR。
-	 * 完整实验记录见 docs/mainline-bringup-log.md 第 19 节。
+	 * 本轮目的：在串口全程记录下，严格验证 DDR52 是否真的不可靠。
+	 * 判据：连续多次启动全成功 + 大文件 md5 校验全过 + 零 I/O error。
 	 *
-	 * HS200 未测（需 1.8V 电压切换，风险高）。
+	 * 收益：读速 45.7 -> 83 MB/s（+82%）；写速两边都是 13 MB/s
+	 * （eMMC 自身瓶颈，与总线无关）。
+	 *
+	 * 失败时回滚：移除下面两行即回到 SDR。
 	 */
+	clk-phase-mmc-ddr52 = <45 45>;
+	mmc-ddr-3_3v;
 	non-removable;
 	status = "okay";
 };
