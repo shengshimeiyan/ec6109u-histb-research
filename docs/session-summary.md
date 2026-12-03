@@ -96,10 +96,22 @@ bootloader 已设为扫描源的那块内存写像素，硬件会自己读走显
 HDMI 上实际显示：
 
     Debian GNU/Linux 11 histb-nas tty1
-    histb-nas login: <往 /dev/tty0 写入的文字>
+    histb-nas login:
 
-即发行版横幅、tty1 的 getty 登录提示符、以及通过 `/dev/tty0` 写入的内容
-都能正常渲染。至此 HDMI 不只是"能刷颜色"，而是可用的文字控制台。
+即发行版横幅与 tty1 的 getty 登录提示符。至此 HDMI 不只是"能刷颜色"，
+而是可用的文字控制台。接 USB 键盘即可在电视上直接登录，不依赖串口或 SSH。
+
+**两个使用注意**（实测踩到）：
+
+1. **控制台只有 ASCII 字形**。内核内置 VGA 8x16 字体不含 CJK，中文会
+   显示成方块。测试或输出日志时用英文；要中文需装 `unifont` 等 CJK
+   点阵字体并用 `setfont` 加载，或在用户态自己往 `/dev/fb0` 渲染。
+
+2. **往 `/dev/tty0` 写文字会接在 getty 提示符后面**。因为那是输出方向，
+   光标停在 `login: ` 行尾。这不是把文字当成了输入（getty 仍等真实键盘），
+   但为了看清内容，测试前应先清屏：
+
+       printf '\033[2J\033[H' > /dev/tty0
 
 ## 三、试过但放弃的
 
