@@ -113,6 +113,39 @@ HDMI 上实际显示：
 
        printf '\033[2J\033[H' > /dev/tty0
 
+### 5. GPU → fb0 通路（图形链路闭环）
+
+前面两步各自通了：GPU 能渲染（`renderD128`）、屏幕能显示（`fb0` 可写），
+但两者还没连起来。`tools/gpu2fb.c` 把这条链路补齐：
+
+    EGL surfaceless 上下文
+      → GPU 渲染全屏四边形（着色器画图案）
+      → glReadPixels 读回 RGBA
+      → 逐行翻转（GL 原点左下，fb 原点左上）+ RGBA→BGRA
+      → 写入 /dev/fb0 mmap
+      → HDMI 显示
+
+**验证**：三个模式都跑通，且采样像素值与着色器逻辑吻合：
+
+    rings     彩色同心环（色相随时间旋转）
+    gradient  横向渐变：G 通道随 y 变化（B99 Gbf/G80/G40 R80）
+    checker   橙灰棋盘
+
+`GL_RENDERER: Mali450` 确认是 GPU 在执行，不是软件渲染。
+
+**性能**：约 1 秒/帧。拆解过：逐字节 RGBA→BGRA 转换只占 15ms，
+真正的开销在 `glReadPixels`（强制 GPU 同步 + 传输 8MB）和
+每次运行的 EGL 上下文创建。静态显示够用，视频/动画不够。
+
+要流畅有两条路，都还没做：
+
+- 用 `EGL_KHR_image_base` 把 fb 内存做成 EGLImage，GPU 直接渲染进去，
+  跳过 glReadPixels（可行，但 EGL 用法复杂）
+- 走 DRM dumb buffer + KMS 直接渲染到扫描缓冲（更正统，但 simpledrm
+  是无 KMS 的，`card0` 不支持 modeset，走不通）
+
+**至此图形链路完整**：GPU 算 → 内存 → 屏幕，全程不碰 VDP 寄存器。
+
 ## 三、试过但放弃的
 
 ### eMMC DDR52
@@ -180,6 +213,5 @@ U-Boot 里 `md.l 0xf8c30000` 读出**全 0**，确认 VDH 硬件块不响应
 
 ## 七、后续可做
 
-- **GPU → fb0**：lima 渲染到离屏缓冲再 memcpy 到 fb0，实现 GPU 加速图形输出
 - **vdd-gpu 解码**：解出 `0x008900dd` 的实际电压，为 GPU 提频铺路
 - **DDR52 根治**：方向转为 SAP DLL 配置（CRG 0x39c）与驱动强度，而非相位

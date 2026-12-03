@@ -97,6 +97,7 @@ hcrc = zlib.crc32(h) & 0xffffffff
 | 温度传感器          | ✅ `/sys/class/thermal/thermal_zone0/temp`，空闲 68°C / 满载 99°C（见日志第 18 节）                           |
 | **HDMI 显示输出**   | ✅ **`/dev/fb0` 可用，1920x1080 ARGB8888，整屏写红/绿/蓝均正确上屏**（见 usb-fix 与 simple-framebuffer 文档） |
 | **HDMI 文字控制台** | ✅ fbcon 240x67，HDMI 显示发行版横幅与 `histb-nas login:` 提示符（bootargs 加 `console=tty0`）                |
+| **GPU → fb0 通路**  | ✅ GPU 渲染结果可上屏（`tools/gpu2fb.c`，`GL_RENDERER: Mali450`），图形链路闭环；约 1 秒/帧，静态显示够用     |
 | 启动时间            | ✅ 从 180+ 秒降到约 7 秒（去掉原厂 dumplog）                                                                  |
 
 **已知不可用**（有完整排查记录，非配置问题）：
@@ -114,6 +115,7 @@ hcrc = zlib.crc32(h) & 0xffffffff
 - `files/config-7.4.0-rc4-thermal` —— 开启 lima + 温度传感器的内核配置
 - `files/config-7.4.0-rc4-fb0` —— **当前运行版**：lima + 温度 + simple-framebuffer（`/dev/fb0`）
 - `tools/lima-test.c` —— GPU 无窗口 EGL 渲染验证程序（`gcc -o lima-test lima-test.c -lEGL -lGLESv2`）
+- `tools/gpu2fb.c` —— GPU 渲染结果写入 `/dev/fb0`（EGL surfaceless → glReadPixels → fb）
 - `tools/uboot_md.py` —— 通过串口抢 U-Boot 提示符读 VDP/vdd-gpu 寄存器
 - `docs/simple-framebuffer-research.md` —— **HDMI 输出完整实施记录**（参数来源与三个坑）
 - `files/ec6109u-mainline.dts` —— 板级 DTS
