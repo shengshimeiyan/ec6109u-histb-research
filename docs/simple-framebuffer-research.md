@@ -251,3 +251,177 @@ vendor fastboot 读出 `0x8380000b`）。
 | 厂商 GFX 设置函数   | `.../vdp_v4_0/hal/98mv200/vdp_hal_gfx.c:VDP_GFX_SetLayerAddr()`                                                  |
 | VDP 基址            | `.../vdp_fpga_define.h`：`DISP_BASE_ADDRESS 0xf8cc0000`                                                          |
 | U-Boot 读寄存器脚本 | `/home/guigui/uboot_md.py`（当前缺 `md.l 0xf8cc7010` 等命令，需扩展）                                            |
+
+---
+
+## 实施结果：成功出画面（2026-12-03）
+
+## 结论
+
+**HDMI 输出打通了。** 往 `/dev/fb0` 写纯红色，显示器整屏变红；
+写纯绿色，整屏变绿。这是本项目第一次让 7.4 主线内核在 HDMI 上真正
+输出可控画面。
+
+关键意义：**完全不需要写 VDP 寄存器**，绕开了 TrustZone 门控。
+
+## 三个必须同时满足的条件（缺一不可）
+
+实施过程中连续踩了三个坑，每一个都让 probe 失败或设备节点不出现：
+
+### 坑 1：必须用 `memory-region`，只写 `reg` 无效
+
+第一次只写了 `chosen` 下的 `framebuffer@...` 节点带 `reg`，probe 报：
+
+    simple-framebuffer ...: probe with driver simple-framebuffer failed with error -22
+
+原因在 `simpledrm.c:simplefb_get_memory_of()`：
+
+    err = of_reserved_mem_region_to_resource(of_node, 0, &r);
+    if (err)
+            return NULL;
+
+它要求节点有一个 `memory-region` 属性指向 `reserved-memory` 下的节点。
+拿不到就返回 NULL，后续 `platform_get_resource()` 也失败，最终 -EINVAL。
+
+而且内核会直接告诉你：
+
+    [drm] preferring "memory-region" over "reg" property
+
+修法：framebuffer 节点里加 `memory-region = <&framebuffer_region>;`。
+
+### 坑 2：帧缓冲被内核 SWIOTLB 占用，需要 `reserved-memory`
+
+即使加了 `memory-region` 还不够，因为那块物理内存在内核启动时已经被
+划进保留区了：
+
+    /sys/kernel/debug/memblock/reserved:
+      3: 0x3aa80000..0x3fbfffff   RSV_KERN
+
+来源是 software IO TLB：
+
+    software IO TLB: mapped [mem 0x3aa80000-0x3ab80000] (1MB)
+
+而帧缓冲 `0x3f69d000-0x3fe85fff` 正好横跨这个区间的尾部。
+
+修法：在根节点加 `reserved-memory` 节点，用 `no-map` 把 bootloader
+本来就预留的那 8MB 明确划走：
+
+    reserved-memory {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            ranges;
+    
+            framebuffer_region: framebuffer@3f69d000 {
+                    reg = <0x0 0x3f69d000 0x0 0x7ea000>;
+                    no-map;
+            };
+    };
+
+依据是 bootloader 启动日志里的保留块清单本来就有
+`0x3F69D000  0x7EA000` 这一条。
+
+生效后 `/proc/iomem` 显示：
+
+    3f69d000-3fe86fff : reserved
+
+### 坑 3：`CONFIG_FB_DEVICE` 没开，`/dev/fb0` 不会出现
+
+这个坑最隐蔽。simpledrm 已经 probe 成功，dmesg 明确写着：
+
+    [drm] Initialized simpledrm 1.0.0 for chosen:framebuffer@3f69d000 on minor 0
+    [drm] fb0: simpledrmdrmfb frame buffer device
+
+但 `/dev/fb*` 就是没有。判据是 `/proc/devices` 里**没有主设备号 29
+（fb）这一行**，`/proc/fb` 也是空的。
+
+原因：`CONFIG_DRM_FBDEV_EMULATION=y` 只提供 DRM 内部的 fbdev 模拟层，
+真正注册 framebuffer 字符设备需要 `CONFIG_FB_DEVICE`：
+
+    CONFIG_FB_CORE=y
+    # CONFIG_FB_DEVICE is not set     <- 缺这个
+
+打开后：
+
+    /dev/fb0                       crw------- 29, 0
+    /proc/fb                       0 simpledrmdrmfb
+    /proc/devices                  29 fb
+
+## 最终可用的 DTS 片段
+
+    / {
+            chosen {
+                    framebuffer@3f69d000 {
+                            compatible = "simple-framebuffer";
+                            memory-region = <&framebuffer_region>;
+                            reg = <0x0 0x3f69d000 0x0 0x7e9000>;
+                            width = <1920>;
+                            height = <1080>;
+                            stride = <7680>;
+                            format = "a8r8g8b8";
+                    };
+            };
+    
+            reserved-memory {
+                    #address-cells = <2>;
+                    #size-cells = <2>;
+                    ranges;
+    
+                    framebuffer_region: framebuffer@3f69d000 {
+                            reg = <0x0 0x3f69d000 0x0 0x7ea000>;
+                            no-map;
+                    };
+            };
+    };
+
+## 需要的配置
+
+    CONFIG_DRM=y
+    CONFIG_DRM_SIMPLEDRM=y
+    CONFIG_DRM_FBDEV_EMULATION=y
+    CONFIG_FB_CORE=y
+    CONFIG_FB_DEVICE=y          <- 关键，缺它没有 /dev/fb0
+
+## 实测验证
+
+参数（全部来自 sysfs，与 U-Boot 读到的完全一致）：
+
+    /dev/fb0                crw------- 29, 0
+    /proc/fb                0 simpledrmdrmfb
+    virtual_size            1920,1080
+    stride                  7680
+    bits_per_pixel          32
+
+写像素验证（ARGB8888 小端，内存字节序 B G R A）：
+
+    perl -e 'print "\x00\x00\xff\xff" x 2073600' > /dev/fb0   # 纯红
+    perl -e 'print "\x00\xff\x00\xff" x 2073600' > /dev/fb0   # 纯绿
+
+两次都是**整屏变色**，肉眼确认。写入 8294400 字节（1920×1080×4），
+读回逐字节一致。
+
+## 现在能做什么
+
+- `/dev/fb0` 可写，任何能写 framebuffer 的程序都能上屏
+- fbcon 可以跑（`/sys/class/graphics/fbcon` 已存在）
+- 可以显示文字、图片、自定义图形
+- **配合 lima**：GPU 渲染到 renderD128 的离屏缓冲，再 memcpy 到 fb0，
+  就能做 GPU 加速的图形输出（lima 已实测可用）
+
+## 仍然存在的限制
+
+- 这是**帧缓冲级**的输出，不是完整的 KMS/DRM 显示驱动：
+  没有热插拔检测、不能改分辨率、没有 page flip、没有硬件光标
+- VDP 寄存器依然写不进去，所以不能改显示时序/色彩空间/缩放
+- 分辨率固定 1920x1080，由 bootloader 决定
+- 若 bootloader 在某个环节复位了 VDP，画面会丢失且无法恢复
+
+## 遗留问题：DTS 里残留 DDR52 配置
+
+实施过程中发现当前 DTS 还带着之前 DDR52 实验的配置：
+
+    clk-phase-mmc-ddr52 = <45 45>;
+    mmc-ddr-3_3v;
+
+导致 eMMC 跑在 DDR52 而非稳定版 SDR。之前实测 DDR52 有间歇性
+`Data timeout, state 3`（见第 19 节），可靠性不如 SDR。
+**需要把这两行移除，恢复 SDR。**

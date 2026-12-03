@@ -34,6 +34,70 @@
 	chosen {
 		stdout-path = "serial0:115200n8";
 		bootargs = "model=mv200 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000,115200n8 root=/dev/mmcblk0p9 rootfstype=ext4 rootwait clk_ignore_unused systemd.unified_cgroup_hierarchy=0 blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),40M(kernel),64M(busybox),512M(backup),-(ubuntu) mem=1G mmz=ddr,0,0,256M vmalloc=500M ip=192.168.1.6::192.168.1.1:255.255.255.0::eth0:off netconsole=6666@192.168.1.6/eth0,6666@192.168.1.10/44:85:00:87:6f:ae ignore_loglevel";
+
+		/*
+		 * simple-framebuffer：接 bootloader 已经建好的 VDP 扫描输出。
+		 *
+		 * VDP 寄存器写入被硬件丢弃（见文档第 13 节），所以主线 VDP
+		 * 驱动无法 probe。但 simplefb 根本不碰寄存器，只往 bootloader
+		 * 已设为扫描源的那块内存写像素，正好绕开这个问题。
+		 *
+		 * 参数全部来自 U-Boot `fastboot# md.l`（tools/uboot_md.py）：
+		 *   G0_ADDR   (0xf8cc7010) = 0x3f69d000  -> 帧缓冲地址
+		 *   G0_STRIDE (0xf8cc701c) = 480         -> x16 = 7680 字节/行
+		 *   G0_CTRL   (0xf8cc7000) = 0xcc008368  -> surface_en=1, ifmt=0x68
+		 *
+		 * 三重交叉验证：
+		 *   1) 480 按 16 字节单位 = 7680 = 1920*4（ARGB8888）
+		 *   2) bootloader 保留块日志里确实有 0x3F69D000 0x7EA000，
+		 *      而 1920*4*1080 = 0x7E9000，余一页
+		 *   3) ifmt 0x68 = VDP_GFX_IFMT_ARGB_8888（vdp_ip_define.h:707）
+		 *
+		 * reg 写 4 个 cell 是因为根节点 #address-cells=<2> / #size-cells=<2>。
+		 * 大小用 0x7e9000（实际需要量）而非 0x7ea000（保留块大小），
+		 * 多出来的 4KiB 不归帧缓冲管。
+		 */
+		framebuffer@3f69d000 {
+			compatible = "simple-framebuffer";
+			/*
+			 * memory-region 是必需的：simpledrm 的
+			 * simplefb_get_memory_of() 调
+			 * of_reserved_mem_region_to_resource(of_node, 0, ...)，
+			 * 拿不到 reserved-memory 引用就返回 NULL，
+			 * 后面 platform_get_resource 也失败 -> -EINVAL。
+			 * 只写 reg 不够（内核会警告 prefer "memory-region"）。
+			 */
+			memory-region = <&framebuffer_region>;
+			reg = <0x0 0x3f69d000 0x0 0x7e9000>;
+			width = <1920>;
+			height = <1080>;
+			stride = <7680>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/*
+	 * 把帧缓冲所占的内存从内核可用内存里拿掉。
+	 *
+	 * 不加这个节点时 simpledrm probe 失败（-EINVAL）：
+	 * 内核的 software IO TLB 把 0x3aa80000-0x3fbfffff 整段标为
+	 * RSV_KERN（见 /sys/kernel/debug/memblock/reserved 第 3 条），
+	 * 而帧缓冲 0x3f69d000-0x3fe85fff 横跨这个区间的末尾，
+	 * 导致 devm_request_mem_region / aperture 申请冲突。
+	 *
+	 * bootloader 自己的保留块日志里明确有
+	 *   0x3F69D000  0x7EA000
+	 * 所以这块本来就是预留给图形层的，用 no-map 声明正好。
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer_region: framebuffer@3f69d000 {
+			reg = <0x0 0x3f69d000 0x0 0x7ea000>;
+			no-map;
+		};
 	};
 
 	memory@0 {
@@ -109,12 +173,17 @@
 	/*
 	 * 只用 52MHz 高速 SDR 模式。
 	 *
-	 * DDR52 与 HS200 在本板上都不可靠：
-	 *   - mmc_select_hs200 直接失败（error -74）
-	 *   - DDR52 下出现 "Data timeout, state 2/3" 与 mmcblk0 I/O error
-	 * 两者都依赖 dtsi 里的 clk-phase 采样/驱动相位（DDR52 是 90/90 度），
-	 * 该相位显然不适配这块板子的走线。对 NAS 来说数据可靠性优先于带宽，
-	 * 故退回单数据率高速模式。
+	 * 曾经试过 DDR52：相位取厂商 3.3V 分支的真值
+	 * （clk-phase-mmc-ddr52 = <45 45> + mmc-ddr-3_3v），确实能启用，
+	 * 读速从 45.7 MB/s 提升到 83 MB/s（+82%），但会出现间歇性的
+	 * "Data timeout, state 3"，且同镜像有一次启动失败。
+	 * 写速两边都是 13 MB/s（eMMC 自身写入瓶颈，与总线无关），
+	 * 所以 DDR52 的收益只有读带宽，代价是可靠性。
+	 *
+	 * 对 NAS 而言数据可靠性优先，故回到 SDR。
+	 * 完整实验记录见 docs/mainline-bringup-log.md 第 19 节。
+	 *
+	 * HS200 未测（需 1.8V 电压切换，风险高）。
 	 */
 	non-removable;
 	status = "okay";
